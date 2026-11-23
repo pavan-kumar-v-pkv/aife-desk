@@ -348,6 +348,8 @@ function viewDesk(snap) {
   const card = st?.scorecard;
   const since = N(s.return_since_start);
   const indexRet = card ? N(card.index_return) : null;
+  const equalCard = st?.scorecard_equal_weight;
+  const equalRet = equalCard ? N(equalCard.index_return) : null;
 
   const alerts = [];
   if (s.halted) alerts.push(`<div class="alert bad"><b>Trading halted.</b> ${esc(s.halt_reason || "The risk gate stopped new trades.")}</div>`);
@@ -361,7 +363,7 @@ function viewDesk(snap) {
 
   const kpis = `<div class="kpis">
     ${kpi("Account value", rs(equity), dayChange !== null ? `<span class="${tone(dayChange)}">${rsSigned(dayChange)} (${pct(dayChange / prev)}) last session</span>` : "first session", "hero")}
-    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` : `from ${rs(N(s.initial_capital))}`)}
+    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") : `from ${rs(N(s.initial_capital))}`)}
     ${kpi("Drawdown", pct(-N(s.drawdown)), `peak ${rs(N(s.peak_equity))}`, "", N(s.drawdown) > 0 ? "down" : "")}
     ${kpi("Cash", rs(cash), `${pctPlain(cash / equity)} of the account`)}
     ${kpi("Holdings", String((s.positions || []).length), `costs paid ${rs(N(s.total_costs))}`)}
@@ -417,7 +419,29 @@ function viewDesk(snap) {
     </div>`);
 
   return `${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
-    <div class="grid">${chart}${orders}</div><div class="grid">${market}${journalSummary(snap)}</div>`;
+    <div class="grid">${chart}${orders}</div><div class="grid">${market}${journalSummary(snap)}</div>${forwardTests(snap)}`;
+}
+
+function forwardTests(snap) {
+  const tests = latestStatus(snap)?.forward_tests || [];
+  if (!tests.length) return "";
+  const versus = (t, name) => {
+    const v = t.versus?.[name];
+    return v ? `<span class="num ${tone(N(v.excess_return))}">${pct(N(v.excess_return))}</span>` : "–";
+  };
+  const rows = tests.map((t) => {
+    const sessions = Math.max(...Object.values(t.versus || {}).map((v) => v?.sessions || 0), 0);
+    const ret = N(t.return_since_start);
+    return `<div class="row wrap">
+      <div class="grow"><div class="title">${esc(t.label)}</div>
+        <div class="detail">${esc(t.holdings)} holdings · since ${esc(dayShort(t.first_day))} · ${sessions} of 250 sessions${t.halted ? " · halted" : ""}</div></div>
+      <div class="right num">${rs(N(t.equity))}<div class="detail"><span class="${tone(ret)}">${pct(ret)}</span></div></div>
+      <div class="right num">vs NIFTY 500 ${versus(t, "NIFTY 500")}<div class="detail">vs Equal wt ${versus(t, "NIFTY500 EQUAL WEIGHT")}</div></div>
+    </div>`;
+  }).join("");
+  return `<div class="grid">${panel("Forward tests", `<div class="rows">${rows}</div>
+    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions.</div>`,
+    `${tests.length} accounts`)}</div>`;
 }
 
 function journalSummary(snap) {

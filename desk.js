@@ -434,13 +434,13 @@ function forwardTests(snap) {
     const ret = N(t.return_since_start);
     return `<div class="row wrap">
       <div class="grow"><div class="title">${esc(t.label)}</div>
-        <div class="detail">${esc(t.holdings)} holdings · since ${esc(dayShort(t.first_day))} · ${sessions} of 250 sessions${t.halted ? " · halted" : ""}</div></div>
+        <div class="detail">${esc(t.holdings)} holdings · since ${esc(dayShort(t.first_day))} · ${sessions} of 250 sessions${t.worst_fall != null ? ` · worst fall ${pctPlain(N(t.worst_fall))}` : ""}${t.halted ? " · halted" : ""}</div></div>
       <div class="right num">${rs(N(t.equity))}<div class="detail"><span class="${tone(ret)}">${pct(ret)}</span></div></div>
       <div class="right num">vs NIFTY 500 ${versus(t, "NIFTY 500")}<div class="detail">vs Equal wt ${versus(t, "NIFTY500 EQUAL WEIGHT")}</div></div>
     </div>`;
   }).join("");
   return `<div class="grid">${panel("Forward tests", `<div class="rows">${rows}</div>
-    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions.</div>`,
+    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions. Worst fall is the deepest drop from a peak so far. H30, H32 and H35 keep trading through any fall, because their backtests fell 38-58% at worst; H20 stops buying after a 15% fall.</div>`,
     `${tests.length} accounts`)}</div>`;
 }
 

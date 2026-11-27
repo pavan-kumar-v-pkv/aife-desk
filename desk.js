@@ -440,7 +440,7 @@ function forwardTests(snap) {
     </div>`;
   }).join("");
   return `<div class="grid">${panel("Forward tests", `<div class="rows">${rows}</div>
-    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions. Worst fall is the deepest drop from a peak so far. H30, H32 and H35 keep trading through any fall, because their backtests fell 38-58% at worst; H20 stops buying after a 15% fall.</div>`,
+    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions. Worst fall is the deepest drop from a peak so far. H30, H32, H35 and H37 never halt, because their backtests fell 38-58% at worst; H37 sells a stock 20% below its peak close; H20 stops buying after a 15% fall.</div>`,
     `${tests.length} accounts`)}</div>`;
 }
 

@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v4";
+const APP_VERSION = "desk-app-v5";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -227,7 +227,9 @@ function stockOf(snap, symbol) {
   if (!info) return null;
   const close = N(info.close), prev = N(info.prev_close);
   return { closes: (info.closes || []).map(([d, c]) => [d, Number(c)]), close, prev,
-           move: close && prev ? close / prev - 1 : null };
+           move: close && prev ? close / prev - 1 : null,
+           candles: info.candles || [], ma50: info.ma50 || [], ma200: info.ma200 || [], rsi14: info.rsi14 || [],
+           company: info.company || null };
 }
 function holdingRows(snap) {
   const s = snap.summary, equity = N(s.equity);
@@ -694,6 +696,89 @@ function viewSystem(snap) {
   return `<div class="grid">${runPanel}${history}</div><div class="grid">${machines}</div>${settings}`;
 }
 
+/* Daily candles with the 50- and 200-day averages, volume, RSI(14) and the account's own fills marked. */
+function candleChart(info, fills, ref) {
+  const c = info?.candles || [];
+  if (c.length < 2) return null;
+  const W = 640, L = 50, R = 12, PT = 10, PH = 200, VH = 46, GAP = 8, RH = 64, B = 22;
+  const H = PT + PH + GAP + VH + GAP + RH + B;
+  const n = c.length, step = (W - L - R) / n, bw = Math.max(1, Math.min(7, step * 0.65));
+  const xs = (i) => L + step * (i + 0.5);
+  const vals = c.flatMap((k) => [k[2], k[3]]).concat((info.ma50 || []).filter(isNum), (info.ma200 || []).filter(isNum));
+  if (ref) vals.push(ref.value);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+  const y = (v) => PT + (1 - (v - lo) / (hi - lo)) * PH;
+  const vols = c.map((k) => k[5]).sort((a, b) => a - b);
+  const vTop = PT + PH + GAP, vMax = vols[Math.floor(vols.length * 0.95)] || vols[vols.length - 1] || 1;   // one spike must not flatten the rest
+  const vh = (v) => Math.min(VH, (v / vMax) * VH);
+  const rTop = vTop + VH + GAP, ry = (v) => rTop + (1 - v / 100) * RH;
+  const parts = [];
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + ((hi - lo) * i) / 4;
+    parts.push(`<line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/><text x="${L - 6}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${esc(inr0.format(v))}</text>`);
+  }
+  if (ref) parts.push(`<line class="ref-line" x1="${L}" x2="${W - R}" y1="${y(ref.value).toFixed(1)}" y2="${y(ref.value).toFixed(1)}"/><text x="${W - R}" y="${(y(ref.value) - 4).toFixed(1)}" text-anchor="end">${esc(ref.label)}</text>`);
+  c.forEach((k, i) => {
+    const up = k[4] >= k[1], cls = up ? "c-up" : "c-down", x = xs(i);
+    const top = y(Math.max(k[1], k[4])), bot = y(Math.min(k[1], k[4]));
+    parts.push(`<line class="${cls}" x1="${x.toFixed(1)}" x2="${x.toFixed(1)}" y1="${y(k[2]).toFixed(1)}" y2="${y(k[3]).toFixed(1)}"/>` +
+      `<rect class="${cls}" x="${(x - bw / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, bot - top).toFixed(1)}"/>` +
+      `<rect class="vol ${cls}" x="${(x - bw / 2).toFixed(1)}" y="${(vTop + VH - vh(k[5])).toFixed(1)}" width="${bw.toFixed(1)}" height="${vh(k[5]).toFixed(1)}"/>`);
+  });
+  const line = (arr, cls) => {
+    const pts = (arr || []).map((v, i) => (isNum(v) ? `${xs(i).toFixed(1)},${y(v).toFixed(1)}` : null));
+    const runs = []; let cur = [];
+    pts.forEach((p) => { if (p) cur.push(p); else if (cur.length) { runs.push(cur); cur = []; } });
+    if (cur.length) runs.push(cur);
+    return runs.map((r) => `<polyline class="${cls}" points="${r.join(" ")}"/>`).join("");
+  };
+  parts.push(line(info.ma50, "ma50"), line(info.ma200, "ma200"));
+  const index = Object.fromEntries(c.map((k, i) => [k[0], i]));
+  for (const f of fills) {
+    const i = index[f.day];
+    if (i === undefined) continue;
+    const x = xs(i), buy = f.side === "BUY";
+    const yy = buy ? y(c[i][3]) + 4 : y(c[i][2]) - 4;
+    const tri = buy ? `${x},${yy} ${x - 5},${yy + 8} ${x + 5},${yy + 8}` : `${x},${yy} ${x - 5},${yy - 8} ${x + 5},${yy - 8}`;
+    parts.push(`<polygon class="${buy ? "m-buy" : "m-sell"}" points="${tri}"><title>${esc(f.side)} ${esc(dayShort(f.day))} at ${esc(inr2.format(f.price))}</title></polygon>`);
+  }
+  parts.push(`<rect class="rsi-band" x="${L}" y="${ry(70).toFixed(1)}" width="${W - L - R}" height="${(ry(30) - ry(70)).toFixed(1)}"/>`,
+    `<text x="${L - 6}" y="${(ry(70) + 4).toFixed(1)}" text-anchor="end">70</text><text x="${L - 6}" y="${(ry(30) + 4).toFixed(1)}" text-anchor="end">30</text>`,
+    `<text x="${L - 6}" y="${(vTop + 10).toFixed(1)}" text-anchor="end">Vol</text>`);
+  const rsiPts = (info.rsi14 || []).map((v, i) => (isNum(v) ? `${xs(i).toFixed(1)},${ry(v).toFixed(1)}` : null)).filter(Boolean);
+  if (rsiPts.length > 1) parts.push(`<polyline class="rsi" points="${rsiPts.join(" ")}"/>`);
+  parts.push(`<text x="${L}" y="${H - 6}">${esc(dayShort(c[0][0]))}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${esc(dayShort(c[n - 1][0]))}</text>`);
+  const lastRsi = [...(info.rsi14 || [])].reverse().find(isNum);
+  return `<svg class="chart candles" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily candles with 50 and 200 day averages, volume and RSI">${parts.join("")}</svg>
+    <div class="legend"><span><i class="lg-ma50"></i>50-day average</span><span><i class="lg-ma200"></i>200-day average</span>
+      <span><i class="lg-rsi"></i>RSI(14)${isNum(lastRsi) ? ` ${lastRsi.toFixed(0)}` : ""}</span>${fills.length ? `<span>▲ bought ▼ sold</span>` : ""}</div>`;
+}
+
+const crore = (v) => (isNum(v) ? (v < 0 ? "−" : "") + "₹" + inr0.format(Math.abs(v) / 1e7) + " cr" : "–");
+
+/* What the filings say, as known at the last close. Every figure is computed from NSE filings by their publish date. */
+function companyCard(card) {
+  if (!card) return `<div class="section-h">Company</div><div class="empty">No filings for this stock on the machine that reported last.</div>`;
+  const ratio = (v, d = 1) => (isNum(v) ? v.toFixed(d) : "–");
+  const stat = (label, value, cls = "") => `<div><div class="label">${esc(label)}</div><div class="num ${cls}">${value}</div></div>`;
+  const qs = card.quarters || [];
+  const maxRev = Math.max(1, ...qs.map((q) => Math.abs(q[1] || 0)));
+  const bars = qs.length ? `<div class="qbars" role="img" aria-label="Revenue and net profit, last ${qs.length} quarters">${qs.map((q) => {
+      const rev = q[1] || 0, np = q[2] || 0;
+      return `<div class="q" title="${esc(dayShort(q[0]))}: revenue ${esc(crore(rev))}, profit ${esc(crore(np))}">
+        <div class="qcol"><span class="rev" style="height:${(Math.abs(rev) / maxRev) * 100}%"></span><span class="${np >= 0 ? "np" : "np neg"}" style="height:${(Math.abs(np) / maxRev) * 100}%"></span></div>
+        <div class="qlab">${esc(new Date(q[0] + "T00:00:00").toLocaleDateString("en-IN", { month: "short", year: "2-digit" }))}</div></div>`;
+    }).join("")}</div>
+    <div class="legend"><span><i class="lg-rev"></i>Revenue</span><span><i class="lg-np"></i>Net profit</span><span>latest ${esc(crore(qs[qs.length - 1][1]))} / ${esc(crore(qs[qs.length - 1][2]))}</span></div>` : "";
+  return `<div class="section-h">Company <span class="aside">${card.consolidated ? "consolidated" : "standalone"}, quarter to ${esc(day(card.period_end))}</span></div>
+    <div class="stats">${stat("P/E (TTM)", ratio(card.pe_ttm))}${stat("Price / book", ratio(card.price_to_book))}${stat("ROE (TTM)", pctPlain(card.roe_ttm), tone(card.roe_ttm))}
+      ${stat("Debt / equity", ratio(card.debt_to_equity, 2))}${stat("Revenue growth", pct(card.revenue_growth_yoy, 1), tone(card.revenue_growth_yoy))}${stat("Net margin", pctPlain(card.net_margin), tone(card.net_margin))}
+      ${stat("Profitable quarters", isNum(card.profitable_quarters_8) ? `${card.profitable_quarters_8} of 8` : "–")}${stat("Promoter holding", isNum(card.promoter_pct) ? card.promoter_pct.toFixed(1) + "%" : "–")}${stat("Promoter, 1 year", isNum(card.promoter_change_4q) ? sign(card.promoter_change_4q) + Math.abs(card.promoter_change_4q).toFixed(1) + " pts" : "–", tone(card.promoter_change_4q))}</div>
+    ${bars}
+    <div class="big-note">From the company's NSE filings, using only what was published by the last close (latest published ${esc(day(card.published))}). Revenue growth compares with the same quarter a year earlier. A dash means the filings don't support that figure; nothing is estimated.</div>`;
+}
+
 /* One stock: price chart, returns, the position, and the latest proposal with its decision. */
 function stockSheet(snap, symbol) {
   const info = stockOf(snap, symbol);
@@ -708,7 +793,10 @@ function stockSheet(snap, symbol) {
   const lo = closes.length ? Math.min(...closes.map((c) => c[1])) : null;
   const last = info?.close ?? holding?.price ?? N(latest?.reference_price);
   const entryRef = holding?.entryPrice ? { value: holding.entryPrice, label: `bought ${inr2.format(holding.entryPrice)}` } : null;
-  const chart = closes.length > 1
+  const fills = proposals(snap).filter((p) => p.symbol === symbol && p.status === "FILLED" && p.fill_day)
+    .map((p) => ({ day: p.fill_day, side: p.side, price: N(p.fill_price) }));
+  const candles = candleChart(info, fills, entryRef);
+  const chart = candles ? candles : closes.length > 1
     ? lineChart([{ name: symbol, color: cssVar("--accent"), area: true, points: closes }],
         { height: 200, fmt: (v) => inr0.format(v), label: `${symbol} closing prices`, ref: entryRef })
     : `<div class="empty">The price chart appears after the next daily run publishes a machine report.</div>`;
@@ -741,8 +829,8 @@ function stockSheet(snap, symbol) {
       ${chart}
       <div class="stats">${stat("1 month", pct(ret(21), 1), tone(ret(21)))}${stat("3 months", pct(ret(63), 1), tone(ret(63)))}${stat("6 months", pct(ret(closes.length - 1), 1), tone(ret(closes.length - 1)))}
         ${stat("6-month high", hi ? inr2.format(hi) : "–")}${stat("6-month low", lo ? inr2.format(lo) : "–")}${stat("From high", hi && last ? pct(last / hi - 1, 1) : "–", hi && last < hi ? "down" : "")}</div>
-      <div class="big-note">NSE closing prices, adjusted for splits and bonuses from the corporate-action records.</div>
-      ${order}${position}${past}
+      <div class="big-note">NSE daily prices, adjusted for splits and bonuses from the corporate-action records; volume as traded.</div>
+      ${order}${position}${companyCard(info?.company)}${past}
     </div></div>`;
 }
 

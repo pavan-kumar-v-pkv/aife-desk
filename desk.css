@@ -274,3 +274,28 @@ body.sheet-open { overflow: hidden; }
   .lb-row { grid-template-columns: 22px minmax(0, 1fr) auto; row-gap: 6px; }
   .lb-edge, .lb-progress { grid-column: 2 / -1; }
 }
+
+/* candle chart */
+.candles .c-up { stroke: var(--up); fill: var(--up); }
+.candles .c-down { stroke: var(--down); fill: var(--down); }
+.candles line.c-up, .candles line.c-down { stroke-width: 1; }
+.candles .vol { opacity: .35; stroke: none; }
+.candles .ma50 { fill: none; stroke: var(--accent); stroke-width: 1.6; }
+.candles .ma200 { fill: none; stroke: var(--brand); stroke-width: 1.6; }
+.candles .rsi { fill: none; stroke: var(--ink); stroke-width: 1.3; }
+.candles .rsi-band { fill: var(--sunken); }
+.candles .m-buy { fill: var(--up); stroke: var(--surface); stroke-width: 1; }
+.candles .m-sell { fill: var(--down); stroke: var(--surface); stroke-width: 1; }
+.legend i.lg-ma50 { background: var(--accent); } .legend i.lg-ma200 { background: var(--brand); } .legend i.lg-rsi { background: var(--ink); }
+.legend i.lg-rev { background: var(--accent); opacity: .35; } .legend i.lg-np { background: var(--up); }
+
+/* quarterly revenue and profit */
+.qbars { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; align-items: end; height: 110px; margin-top: 4px; }
+.q { display: grid; grid-template-rows: 1fr auto; height: 100%; gap: 4px; min-width: 0; }
+.qcol { position: relative; display: flex; align-items: flex-end; justify-content: center; gap: 2px; }
+.qcol span { display: block; width: 42%; border-radius: 2px 2px 0 0; }
+.qcol .rev { background: var(--accent); opacity: .35; }
+.qcol .np { background: var(--up); }
+.qcol .np.neg { background: var(--down); }
+.qlab { font-size: 10.5px; color: var(--muted); text-align: center; white-space: nowrap; overflow: hidden; }
+.candles text { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }

@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v3";
+const APP_VERSION = "desk-app-v4";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -363,7 +363,9 @@ function viewDesk(snap) {
   const rec = recorderStatus(snap);
   if (rec?.missing_trading_days?.length)
     alerts.push(`<div class="alert warn"><div><b>Quote recorder missed ${rec.missing_trading_days.length} trading day${rec.missing_trading_days.length > 1 ? "s" : ""}:</b> ${esc(rec.missing_trading_days.map(dayShort).join(", "))}. Those quotes can't be recovered. Log in to FYERS on the Mac before 09:15 each trading day.</div></div>`);
-  for (const n of s.notes || []) alerts.push(`<div class="alert info">${esc(n)}</div>`);
+  const notes = s.notes || [];
+  if (notes.length) alerts.push(`<details class="alert info notes"><summary>${notes.length} note${notes.length > 1 ? "s" : ""} from the last run</summary>
+    <ul>${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>`);
 
   const kpis = `<div class="kpis">
     ${kpi("Account value", rs(equity), dayChange !== null ? `<span class="${tone(dayChange)}">${rsSigned(dayChange)} (${pct(dayChange / prev)}) last session</span>` : "first session", "hero")}
@@ -422,30 +424,86 @@ function viewDesk(snap) {
         <div class="right">${chip("Paper only", "warn")}</div></div>
     </div>`);
 
-  return `${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
-    <div class="grid">${chart}${orders}</div><div class="grid">${market}${journalSummary(snap)}</div>${forwardTests(snap)}`;
+  return `${healthStrip(snap, waiting)}${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
+    <div class="grid">${chart}${orders}</div>${forwardTests(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
+}
+
+/* "4 quote days ... need 60" -> {have: 4, need: 60}; null when a check carries no count */
+function checkCount(check) {
+  const m = check?.detail?.match(/^(\d+)\b.*?need (\d+)/);
+  return m ? { have: Number(m[1]), need: Number(m[2]) } : null;
+}
+function readinessCheck(snap, name) {
+  return latestStatus(snap)?.readiness?.checks?.find((c) => c.name === name) || null;
+}
+const tile = (state, label, value, sub) =>
+  `<div class="tile ${state}"><div class="label">${esc(label)}</div><div class="value">${value}</div><div class="sub">${sub}</div></div>`;
+
+/* One line a trader reads first: is today's data in, did the recorder run, how far along, anything to decide? */
+function healthStrip(snap, waiting) {
+  const s = snap.summary, st = latestStatus(snap), expected = expectedSession();
+  const fresh = s.signal_day && s.signal_day >= expected;
+  const data = tile(fresh ? "good" : "warn", "Account data", esc(dayShort(s.signal_day)),
+    fresh ? `up to date${st ? ` · ${esc(st.runner)}` : ""}` : `waiting for ${esc(dayShort(expected))}`);
+  const rec = recorderStatus(snap), quotes = checkCount(readinessCheck(snap, "observed_bid_ask"));
+  const recFresh = rec?.last && rec.last >= expected;
+  const quote = tile(!rec ? "plain" : recFresh ? "good" : "warn", "Quote recorder",
+    rec ? esc(dayShort(rec.last)) : "–",
+    quotes ? `${quotes.have} of ${quotes.need} full days` : "no report yet");
+  const paper = checkCount(readinessCheck(snap, "paper_trading_history"));
+  const record = tile("plain", "Paper record", paper ? `${paper.have} <small>of ${paper.need}</small>` : "–",
+    paper ? `${Math.max(0, paper.need - paper.have)} sessions to go` : "sessions");
+  const decide = tile(waiting ? "warn" : "good", "Your decisions", String(waiting),
+    waiting ? "orders need your OK before 09:15" : "nothing to approve");
+  return `<div class="health" aria-label="Status at a glance">${data}${quote}${record}${decide}</div>`;
+}
+
+/* The readiness checklist as progress, so the distance to real money is visible every day. */
+function roadToLive(snap) {
+  const ready = latestStatus(snap)?.readiness;
+  if (!ready) return panel("Road to live", `<div class="empty">Appears after the next daily run publishes a machine report.</div>`);
+  const label = { edge_established: "A proven strategy", observed_bid_ask: "Days of real bid/ask", paper_trading_history: "Paper sessions",
+    paper_drawdown_controlled: "Paper worst fall under 15%", shadow_fills_at_real_quotes: "Fills checked against real quotes",
+    ai_reviewer_evaluated: "AI reviewer (if used)", broker_reconciliation_and_idempotent_execution: "Safe order placement built",
+    explicit_live_opt_in: "Your go-ahead" };
+  const rows = ready.checks.map((c) => {
+    const n = checkCount(c);
+    return `<div class="row"><div class="grow"><div class="title">${esc(label[c.name] || c.name.replaceAll("_", " "))}</div>
+      ${n ? `<div class="progress">${bar(n.have / n.need, c.passed ? "" : "brand")}<span class="num">${n.have}/${n.need}</span></div>` : `<div class="detail">${esc(c.detail)}</div>`}</div>
+      <div class="right">${c.passed ? chip("Done", "good") : chip("Open", "plain")}</div></div>`;
+  }).join("");
+  const done = ready.checks.filter((c) => c.passed).length;
+  return panel("Road to live", `<div class="rows">${rows}</div>
+    <div class="big-note" style="margin-top:6px">Real orders stay blocked until every line is done. Computed from the data on disk; the app cannot change it.</div>`,
+    `${done} of ${ready.checks.length} done`);
 }
 
 function forwardTests(snap) {
-  const tests = latestStatus(snap)?.forward_tests || [];
+  const tests = (latestStatus(snap)?.forward_tests || []).map((t) => {
+    const v = t.versus?.["NIFTY 500"], e = t.versus?.["NIFTY500 EQUAL WEIGHT"];
+    return { ...t, excess: v ? N(v.excess_return) : null, excessEqual: e ? N(e.excess_return) : null,
+             sessions: Math.max(...Object.values(t.versus || {}).map((x) => x?.sessions || 0), 0) };
+  }).sort((a, b) => (b.excess ?? -9) - (a.excess ?? -9));
   if (!tests.length) return "";
-  const versus = (t, name) => {
-    const v = t.versus?.[name];
-    return v ? `<span class="num ${tone(N(v.excess_return))}">${pct(N(v.excess_return))}</span>` : "–";
-  };
-  const rows = tests.map((t) => {
-    const sessions = Math.max(...Object.values(t.versus || {}).map((v) => v?.sessions || 0), 0);
-    const ret = N(t.return_since_start);
-    return `<div class="row wrap">
-      <div class="grow"><div class="title">${esc(t.label)}</div>
-        <div class="detail">${esc(t.holdings)} holdings · since ${esc(dayShort(t.first_day))} · ${sessions} of 250 sessions${t.worst_fall != null ? ` · worst fall ${pctPlain(N(t.worst_fall))}` : ""}${t.halted ? " · halted" : ""}</div></div>
-      <div class="right num">${rs(N(t.equity))}<div class="detail"><span class="${tone(ret)}">${pct(ret)}</span></div></div>
-      <div class="right num">vs NIFTY 500 ${versus(t, "NIFTY 500")}<div class="detail">vs Equal wt ${versus(t, "NIFTY500 EQUAL WEIGHT")}</div></div>
+  const scale = Math.max(0.01, ...tests.map((t) => Math.abs(t.excess || 0)));
+  const halts = { h17: true };
+  const rows = tests.map((t, i) => {
+    const ret = N(t.return_since_start), x = t.excess;
+    const width = x === null ? 0 : (Math.abs(x) / scale) * 50;
+    return `<div class="lb-row">
+      <div class="lb-rank num">${i + 1}</div>
+      <div class="lb-name"><div class="title">${esc(t.label)}</div>
+        <div class="detail">${esc(t.holdings)} holdings · ${halts[t.name] ? "halts at a 15% fall" : "no halt"}${t.worst_fall != null ? ` · worst fall ${pctPlain(N(t.worst_fall))}` : ""}${t.halted ? " · halted" : ""}</div></div>
+      <div class="lb-ret num"><span class="${tone(ret)}">${pct(ret)}</span><div class="detail">${rs(N(t.equity))}</div></div>
+      <div class="lb-edge" title="Return minus the NIFTY 500 over the same sessions">
+        <div class="div-bar"><span class="${x >= 0 ? "pos" : "neg"}" style="width:${width}%"></span></div>
+        <div class="detail num">vs NIFTY 500 <span class="${tone(x)}">${pct(x)}</span> · Equal wt <span class="${tone(t.excessEqual)}">${pct(t.excessEqual)}</span></div></div>
+      <div class="lb-progress"><div class="progress">${bar(t.sessions / 250)}<span class="num">${t.sessions}/250</span></div></div>
     </div>`;
   }).join("");
-  return `<div class="grid">${panel("Forward tests", `<div class="rows">${rows}</div>
-    <div class="big-note" style="margin-top:6px">Paper accounts testing strategies on data they have never seen. Each needs 250 sessions, and must beat both indices, before it counts. Points are the account's return minus the index's over the same sessions. Worst fall is the deepest drop from a peak so far. H30, H32, H35 and H37 never halt, because their backtests fell 38-58% at worst; H37 sells a stock 20% below its peak close; H20 stops buying after a 15% fall.</div>`,
-    `${tests.length} accounts`)}</div>`;
+  return panel("Forward tests", `<div class="lb">${rows}</div>
+    <div class="big-note" style="margin-top:8px">Ranked by return minus the NIFTY 500 over the same sessions. A test counts only after 250 sessions, and must beat both indices then; early leads are mostly noise.</div>`,
+    `${tests.length} accounts`);
 }
 
 function journalSummary(snap) {

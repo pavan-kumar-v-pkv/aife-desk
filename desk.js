@@ -199,10 +199,15 @@ async function loadSnapshot(gh) {
 }
 
 /* ---------- derived views of the snapshot (display only) ---------- */
+/* the newest price day a machine's report holds; a machine that could not download is older than one that did */
+function dataDay(status) {
+  return String(status.project?.data?.[0]?.last || "");
+}
+function newestFirst(a, b) {
+  return dataDay(b).localeCompare(dataDay(a)) || String(b.generated_at).localeCompare(String(a.generated_at));
+}
 function latestStatus(snap) {
-  const all = Object.values(snap.statuses || {});
-  all.sort((a, b) => String(b.generated_at).localeCompare(String(a.generated_at)));
-  return all[0] || null;
+  return Object.values(snap.statuses || {}).sort(newestFirst)[0] || null;
 }
 function proposals(snap) { return (snap.account?.proposals || snap.summary.proposals || []).slice(); }
 function hypothesesOf(snap) {
@@ -217,8 +222,7 @@ function recorderStatus(snap) {
 }
 /* closes and the day's move of one stock, from the newest machine report that has it */
 function stockOf(snap, symbol) {
-  const reports = Object.values(snap.statuses || {}).filter((s) => s.stocks?.[symbol])
-    .sort((a, b) => String(b.generated_at).localeCompare(String(a.generated_at)));
+  const reports = Object.values(snap.statuses || {}).filter((s) => s.stocks?.[symbol]).sort(newestFirst);
   const info = reports[0]?.stocks?.[symbol];
   if (!info) return null;
   const close = N(info.close), prev = N(info.prev_close);

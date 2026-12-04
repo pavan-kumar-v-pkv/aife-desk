@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v5";
+const APP_VERSION = "desk-app-v6";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -364,7 +364,7 @@ function viewDesk(snap) {
     alerts.push(`<div class="alert warn"><div><b>No run recorded for ${esc(day(expected))} yet</b> (unless it was a market holiday). The Mac runs at 19:30 and GitHub at 20:15, 22:00 and 07:00. You can start one from System.</div></div>`);
   const rec = recorderStatus(snap);
   if (rec?.missing_trading_days?.length)
-    alerts.push(`<div class="alert warn"><div><b>Quote recorder missed ${rec.missing_trading_days.length} trading day${rec.missing_trading_days.length > 1 ? "s" : ""}:</b> ${esc(rec.missing_trading_days.map(dayShort).join(", "))}. Those quotes can't be recovered. Log in to FYERS on the Mac before 09:15 each trading day.</div></div>`);
+    alerts.push(`<div class="alert warn"><div><b>Quote recorder missed ${rec.missing_trading_days.length} trading day${rec.missing_trading_days.length > 1 ? "s" : ""}:</b> ${esc(rec.missing_trading_days.map(dayShort).join(", "))}. Those quotes can't be recovered. Approve the FYERS login from the morning notification before 09:15 each trading day.</div></div>`);
   const notes = s.notes || [];
   if (notes.length) alerts.push(`<details class="alert info notes"><summary>${notes.length} note${notes.length > 1 ? "s" : ""} from the last run</summary>
     <ul>${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>`);

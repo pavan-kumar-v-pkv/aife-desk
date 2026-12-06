@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v6";
+const APP_VERSION = "desk-app-v7";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -356,6 +356,10 @@ function viewDesk(snap) {
   const indexRet = card ? N(card.index_return) : null;
   const equalCard = st?.scorecard_equal_weight;
   const equalRet = equalCard ? N(equalCard.index_return) : null;
+  const afterTax = card?.after_tax;
+  const afterTaxLine = afterTax && afterTax.index_return !== "None"
+    ? `<br>After tax if sold: <span class="${tone(N(afterTax.strategy_return))}">${pct(N(afterTax.strategy_return))}</span> · NIFTY 500 <span class="${tone(N(afterTax.index_return))}">${pct(N(afterTax.index_return))}</span>`
+    : "";
 
   const alerts = [];
   if (s.halted) alerts.push(`<div class="alert bad"><b>Trading halted.</b> ${esc(s.halt_reason || "The risk gate stopped new trades.")}</div>`);
@@ -371,7 +375,7 @@ function viewDesk(snap) {
 
   const kpis = `<div class="kpis">
     ${kpi("Account value", rs(equity), dayChange !== null ? `<span class="${tone(dayChange)}">${rsSigned(dayChange)} (${pct(dayChange / prev)}) last session</span>` : "first session", "hero")}
-    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") : `from ${rs(N(s.initial_capital))}`)}
+    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") + afterTaxLine : `from ${rs(N(s.initial_capital))}`)}
     ${kpi("Drawdown", pct(-N(s.drawdown)), `peak ${rs(N(s.peak_equity))}`, "", N(s.drawdown) > 0 ? "down" : "")}
     ${kpi("Cash", rs(cash), `${pctPlain(cash / equity)} of the account`)}
     ${kpi("Holdings", String((s.positions || []).length), `costs paid ${rs(N(s.total_costs))}`)}

@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v7";
+const APP_VERSION = "desk-app-v8";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -356,6 +356,9 @@ function viewDesk(snap) {
   const indexRet = card ? N(card.index_return) : null;
   const equalCard = st?.scorecard_equal_weight;
   const equalRet = equalCard ? N(equalCard.index_return) : null;
+  const factors = st?.scorecard_factors || {};
+  const factorLine = Object.entries(factors).filter(([, c]) => c).map(([name, c]) =>
+    `${esc(name.replace("NIFTY200 ", "").replace("NIFTY ", ""))} <span class="${tone(N(c.index_return))}">${pct(N(c.index_return))}</span>`).join(" · ");
   const afterTax = card?.after_tax;
   const afterTaxLine = afterTax && afterTax.index_return !== "None"
     ? `<br>After tax if sold: <span class="${tone(N(afterTax.strategy_return))}">${pct(N(afterTax.strategy_return))}</span> · NIFTY 500 <span class="${tone(N(afterTax.index_return))}">${pct(N(afterTax.index_return))}</span>`
@@ -375,7 +378,7 @@ function viewDesk(snap) {
 
   const kpis = `<div class="kpis">
     ${kpi("Account value", rs(equity), dayChange !== null ? `<span class="${tone(dayChange)}">${rsSigned(dayChange)} (${pct(dayChange / prev)}) last session</span>` : "first session", "hero")}
-    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") + afterTaxLine : `from ${rs(N(s.initial_capital))}`)}
+    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") + afterTaxLine + (factorLine ? `<br>Factor indices: ${factorLine}` : "") : `from ${rs(N(s.initial_capital))}`)}
     ${kpi("Drawdown", pct(-N(s.drawdown)), `peak ${rs(N(s.peak_equity))}`, "", N(s.drawdown) > 0 ? "down" : "")}
     ${kpi("Cash", rs(cash), `${pctPlain(cash / equity)} of the account`)}
     ${kpi("Holdings", String((s.positions || []).length), `costs paid ${rs(N(s.total_costs))}`)}
@@ -487,7 +490,9 @@ function roadToLive(snap) {
 function forwardTests(snap) {
   const tests = (latestStatus(snap)?.forward_tests || []).map((t) => {
     const v = t.versus?.["NIFTY 500"], e = t.versus?.["NIFTY500 EQUAL WEIGHT"];
+    const m = t.versus?.["NIFTY200 MOMENTUM 30"], a = t.versus?.["NIFTY ALPHA 50"];
     return { ...t, excess: v ? N(v.excess_return) : null, excessEqual: e ? N(e.excess_return) : null,
+             excessMomentum: m ? N(m.excess_return) : null, excessAlpha: a ? N(a.excess_return) : null,
              sessions: Math.max(...Object.values(t.versus || {}).map((x) => x?.sessions || 0), 0) };
   }).sort((a, b) => (b.excess ?? -9) - (a.excess ?? -9));
   if (!tests.length) return "";
@@ -503,7 +508,7 @@ function forwardTests(snap) {
       <div class="lb-ret num"><span class="${tone(ret)}">${pct(ret)}</span><div class="detail">${rs(N(t.equity))}</div></div>
       <div class="lb-edge" title="Return minus the NIFTY 500 over the same sessions">
         <div class="div-bar"><span class="${x >= 0 ? "pos" : "neg"}" style="width:${width}%"></span></div>
-        <div class="detail num">vs NIFTY 500 <span class="${tone(x)}">${pct(x)}</span> · Equal wt <span class="${tone(t.excessEqual)}">${pct(t.excessEqual)}</span></div></div>
+        <div class="detail num">vs NIFTY 500 <span class="${tone(x)}">${pct(x)}</span> · Equal wt <span class="${tone(t.excessEqual)}">${pct(t.excessEqual)}</span>${t.excessMomentum !== null ? ` · Momentum 30 <span class="${tone(t.excessMomentum)}">${pct(t.excessMomentum)}</span>` : ""}${t.excessAlpha !== null ? ` · Alpha 50 <span class="${tone(t.excessAlpha)}">${pct(t.excessAlpha)}</span>` : ""}</div></div>
       <div class="lb-progress"><div class="progress">${bar(t.sessions / 250)}<span class="num">${t.sessions}/250</span></div></div>
     </div>`;
   }).join("");

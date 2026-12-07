@@ -11,12 +11,13 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v8";
+const APP_VERSION = "desk-app-v9";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
 const DEFAULT_REPO = "pavan-kumar-v-pkv/ai-investment-trading-engine";
 const STATE_BRANCH = "paper-state";
+const QUOTES_BRANCH = "quotes";       // sealed quote days only (scripts/sync_quotes.py)
 const WORKFLOW = "paper-daily.yml";
 const STALE_AFTER_MS = 5 * 60 * 1000;
 const KEYS = { token: "aife.token", repo: "aife.repo", snapshot: "aife.snapshot", tab: "aife.tab" };
@@ -160,7 +161,7 @@ function parseCloses(csv) {
 
 async function loadSnapshot(gh) {
   const settle = (p) => p.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
-  const [summary, account, index, nifty50, vix, statusDir, commits, runs, hyp] = await Promise.all([
+  const [summary, account, index, nifty50, vix, statusDir, commits, runs, hyp, quoteDir] = await Promise.all([
     settle(gh.json("data/paper/summary.json")),
     settle(gh.json("data/paper/account.json")),
     settle(gh.file("data/cache/index/NIFTY_500.csv")),
@@ -170,6 +171,7 @@ async function loadSnapshot(gh) {
     settle(gh.commits()),
     settle(gh.runs()),
     settle(gh.json("docs/hypotheses.json", "main")),
+    settle(gh.dir("data/quotes", QUOTES_BRANCH)),
   ]);
   if (!summary.ok) throw summary.error;
   const statuses = {};
@@ -191,6 +193,8 @@ async function loadSnapshot(gh) {
               "India VIX": vix.ok ? parseCloses(vix.value) : {} },
     decisions: decisions.ok ? decisions.value : { version: DECISIONS_VERSION, decisions: {} },
     statuses,
+    quoteDays: quoteDir.ok && Array.isArray(quoteDir.value)
+      ? quoteDir.value.filter((f) => f.type === "dir" && /^\d{4}-\d{2}-\d{2}$/.test(f.name)).map((f) => f.name) : null,
     commits: commits.ok ? commits.value : [],
     runs: runs.ok ? runs.value.workflow_runs || [] : [],
     runsError: runs.ok ? null : explain(runs.error, "Workflow runs"),
@@ -217,8 +221,22 @@ function hypothesesOf(snap) {
 }
 function recorderStatus(snap) {
   // only a machine that records quotes reports any; prefer the one with the most sealed days
-  return Object.values(snap.statuses || {}).map((s) => s.project?.recorder).filter((r) => r && r.recorded_days > 0)
+  const rec = Object.values(snap.statuses || {}).map((s) => s.project?.recorder).filter((r) => r && r.recorded_days > 0)
     .sort((a, b) => b.sealed_days - a.sealed_days)[0] || null;
+  return withQuoteBranch(rec, snap.quoteDays);
+}
+/* A machine's report is written by its evening run, so a day sent later (the phone's 21:42 send, the 16:00/19:00
+   safety net) would still show as missed. The quotes branch holds only sealed, verified days: any day on it is
+   recorded, whatever the report says. Days are never added to the missed list here, only removed. */
+function withQuoteBranch(rec, quoteDays) {
+  if (!rec || !quoteDays?.length) return rec;
+  const onBranch = new Set(quoteDays);
+  const newest = quoteDays.slice().sort().at(-1);
+  return { ...rec,
+    missing_trading_days: (rec.missing_trading_days || []).filter((d) => !onBranch.has(d)),
+    recorded_days: Math.max(rec.recorded_days, onBranch.size),
+    sealed_days: Math.max(rec.sealed_days, onBranch.size),
+    last: rec.last && rec.last > newest ? rec.last : newest };
 }
 /* closes and the day's move of one stock, from the newest machine report that has it */
 function stockOf(snap, symbol) {

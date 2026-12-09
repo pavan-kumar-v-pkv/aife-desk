@@ -11,13 +11,14 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v9";
+const APP_VERSION = "desk-app-v12";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
 const DEFAULT_REPO = "pavan-kumar-v-pkv/ai-investment-trading-engine";
 const STATE_BRANCH = "paper-state";
 const QUOTES_BRANCH = "quotes";       // sealed quote days only (scripts/sync_quotes.py)
+const HEARTBEAT_BRANCH = "recorder-heartbeat";   // the recorder's live status (src/market_data/heartbeat.py)
 const WORKFLOW = "paper-daily.yml";
 const STALE_AFTER_MS = 5 * 60 * 1000;
 const KEYS = { token: "aife.token", repo: "aife.repo", snapshot: "aife.snapshot", tab: "aife.tab" };
@@ -161,7 +162,7 @@ function parseCloses(csv) {
 
 async function loadSnapshot(gh) {
   const settle = (p) => p.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
-  const [summary, account, index, nifty50, vix, statusDir, commits, runs, hyp, quoteDir] = await Promise.all([
+  const [summary, account, index, nifty50, vix, statusDir, commits, runs, hyp, quoteDir, beatDir] = await Promise.all([
     settle(gh.json("data/paper/summary.json")),
     settle(gh.json("data/paper/account.json")),
     settle(gh.file("data/cache/index/NIFTY_500.csv")),
@@ -172,6 +173,7 @@ async function loadSnapshot(gh) {
     settle(gh.runs()),
     settle(gh.json("docs/hypotheses.json", "main")),
     settle(gh.dir("data/quotes", QUOTES_BRANCH)),
+    settle(gh.dir("data/heartbeat", HEARTBEAT_BRANCH)),
   ]);
   if (!summary.ok) throw summary.error;
   const statuses = {};
@@ -179,6 +181,12 @@ async function loadSnapshot(gh) {
     const files = statusDir.value.filter((f) => f.name.endsWith(".json"));
     const loaded = await Promise.all(files.map((f) => settle(gh.json(f.path))));
     loaded.forEach((r, i) => { if (r.ok) statuses[files[i].name.replace(/\.json$/, "")] = r.value; });
+  }
+  const heartbeats = [];
+  if (beatDir.ok && Array.isArray(beatDir.value)) {
+    const files = beatDir.value.filter((f) => f.name.endsWith(".json"));
+    const loaded = await Promise.all(files.map((f) => settle(gh.json(f.path, HEARTBEAT_BRANCH))));
+    loaded.forEach((r) => { if (r.ok) heartbeats.push(r.value); });
   }
   const signalDay = summary.value.signal_day;
   const decisions = signalDay ? await settle(gh.json(`data/decisions/${signalDay}.json`)) : { ok: false };
@@ -193,6 +201,7 @@ async function loadSnapshot(gh) {
               "India VIX": vix.ok ? parseCloses(vix.value) : {} },
     decisions: decisions.ok ? decisions.value : { version: DECISIONS_VERSION, decisions: {} },
     statuses,
+    heartbeats,
     quoteDays: quoteDir.ok && Array.isArray(quoteDir.value)
       ? quoteDir.value.filter((f) => f.type === "dir" && /^\d{4}-\d{2}-\d{2}$/.test(f.name)).map((f) => f.name) : null,
     commits: commits.ok ? commits.value : [],
@@ -238,6 +247,36 @@ function withQuoteBranch(rec, quoteDays) {
     sealed_days: Math.max(rec.sealed_days, onBranch.size),
     last: rec.last && rec.last > newest ? rec.last : newest };
 }
+/* The recorder right now, from its newest heartbeat; null outside a weekday session or with no heartbeat at all.
+   `now` is a Date. A recorder that has not written for BEAT_STALE_MIN during the session is reported as silent:
+   it beats every 10 minutes while recording, so that is two missed beats. */
+const BEAT_STALE_MIN = 20;
+function liveRecorder(heartbeats, now) {
+  if (!heartbeats?.length) return null;
+  const ist = new Date(now.getTime() + (IST_OFFSET_MIN + now.getTimezoneOffset()) * 60000);
+  if (ist.getDay() === 0 || ist.getDay() === 6) return null;
+  const minute = ist.getHours() * 60 + ist.getMinutes();
+  const p = (n) => String(n).padStart(2, "0");
+  const today = `${ist.getFullYear()}-${p(ist.getMonth() + 1)}-${p(ist.getDate())}`;
+  const beat = heartbeats.slice().sort((a, b) => String(b.at).localeCompare(String(a.at)))[0];
+  const inSession = minute >= 9 * 60 + 20 && minute <= 15 * 60 + 30;
+  if (String(beat.at).slice(0, 10) !== today)
+    return inSession ? { kind: "bad", text: "No word from the recorder today", alert: true } : null;
+  const age = Math.max(0, Math.round((now.getTime() - new Date(beat.at).getTime()) / 60000));
+  const ago = age < 1 ? "just now" : `${age} min ago`;
+  switch (beat.state) {
+    case "holiday": return { kind: "plain", text: "NSE holiday" };
+    case "session over": return { kind: "good", text: "Session recorded" };
+    case "stopped": return { kind: "bad", text: `Stopped at ${String(beat.at).slice(11, 16)}`, alert: true };
+    case "waiting for login":
+      return { kind: minute >= 9 * 60 + 5 ? "bad" : "warn", text: "Waiting for the FYERS login", alert: minute >= 9 * 60 + 5 };
+    default:
+      if (inSession && age > BEAT_STALE_MIN)
+        return { kind: "bad", text: `Silent for ${age} min (last ${beat.runner} beat ${String(beat.at).slice(11, 16)})`, alert: true };
+      return { kind: "good", text: beat.state === "recording" ? `Recording · ${ago}` : `Started · ${ago}` };
+  }
+}
+
 /* closes and the day's move of one stock, from the newest machine report that has it */
 function stockOf(snap, symbol) {
   const reports = Object.values(snap.statuses || {}).filter((s) => s.stocks?.[symbol]).sort(newestFirst);
@@ -247,7 +286,7 @@ function stockOf(snap, symbol) {
   return { closes: (info.closes || []).map(([d, c]) => [d, Number(c)]), close, prev,
            move: close && prev ? close / prev - 1 : null,
            candles: info.candles || [], ma50: info.ma50 || [], ma200: info.ma200 || [], rsi14: info.rsi14 || [],
-           company: info.company || null };
+           company: info.company || null, insider: info.insider || null };
 }
 function holdingRows(snap) {
   const s = snap.summary, equity = N(s.equity);
@@ -387,6 +426,9 @@ function viewDesk(snap) {
   const expected = expectedSession();
   if (s.signal_day && s.signal_day < expected)
     alerts.push(`<div class="alert warn"><div><b>No run recorded for ${esc(day(expected))} yet</b> (unless it was a market holiday). The Mac runs at 19:30 and GitHub at 20:15, 22:00 and 07:00. You can start one from System.</div></div>`);
+  const live = liveRecorder(snap.heartbeats, new Date());
+  if (live?.alert)
+    alerts.push(`<div class="alert bad"><div><b>Quote recorder: ${esc(live.text)}.</b> Open Termux on the phone and check <code>tail -3 ~/aife-recorder.log</code>; the watchdog restarts a stopped recorder within 5 minutes, and a missing FYERS login is approved from the morning notification.</div></div>`);
   const rec = recorderStatus(snap);
   if (rec?.missing_trading_days?.length)
     alerts.push(`<div class="alert warn"><div><b>Quote recorder missed ${rec.missing_trading_days.length} trading day${rec.missing_trading_days.length > 1 ? "s" : ""}:</b> ${esc(rec.missing_trading_days.map(dayShort).join(", "))}. Those quotes can't be recovered. Approve the FYERS login from the morning notification before 09:15 each trading day.</div></div>`);
@@ -451,8 +493,41 @@ function viewDesk(snap) {
         <div class="right">${chip("Paper only", "warn")}</div></div>
     </div>`);
 
-  return `${healthStrip(snap, waiting)}${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
-    <div class="grid">${chart}${orders}</div>${forwardTests(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
+  return `${mlBanner(snap)}${healthStrip(snap, waiting)}${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
+    <div class="grid">${chart}${orders}</div>${whyMarketMoved(snap)}${newsPanel(snap)}${forwardTests(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
+}
+
+/* Headlines from public RSS feeds (H54): the session's tone and anything naming a holding. Recorded forward only. */
+function newsPanel(snap) {
+  const n = (latestStatus(snap) || {}).news;
+  if (!n) return "";
+  const safeLink = (u) => (/^https:\/\//.test(u) ? u : "#");
+  const held = Object.entries(n.holdings || {}).map(([sym, items]) => items.map((h) => `<div class="row wrap">
+      <div>${symBtn(sym)}</div><div class="grow"><a href="${esc(safeLink(h.link))}" target="_blank" rel="noopener noreferrer">${esc(h.title)}</a>
+      <div class="detail">${esc(h.source)} · ${esc(new Date(h.published).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</div></div></div>`).join("")).join("");
+  const toneText = isNum(n.tone) ? `${n.negative} negative and ${n.positive} positive of ${n.headlines} headlines` : "no headlines in the session window";
+  return panel("News", `<div class="rows"><div class="row"><div class="grow"><div class="title">Tone of the session to ${esc(dayShort(n.session))} 15:30</div>
+      <div class="detail">${esc(toneText)}</div></div></div></div>
+    ${held ? `<div class="section-h">About your holdings</div><div class="rows">${held}</div>` : `<div class="empty">No recorded headline names a holding this week.</div>`}
+    <div class="big-note" style="margin-top:8px">Economic Times, Mint and BusinessLine market feeds, recorded since ${esc(day(n.recorded_since))}. Tone is a fixed word count, not a model; whether it predicts anything is test H54.</div>`);
+}
+
+/* What moved with the market on the last session (market-explainer-v1): things that happened together, not causes. */
+function whyMarketMoved(snap) {
+  const m = (latestStatus(snap) || {}).market_day;
+  if (!m) return "";
+  const mover = (x) => `<div class="row"><div class="grow"><div class="title">${symBtn(x.symbol)}</div>
+      <div class="detail">${esc(x.sector)}${x.filings?.length ? ` · filed: ${esc(x.filings.slice(0, 2).join("; "))}` : ""}</div></div>
+      <div class="right num ${tone(x.change)}">${pct(x.change, 1)}</div></div>`;
+  const sectors = (m.sectors || []).slice(0, 6).map((x) => `<div class="row"><div class="grow"><div class="title">${esc(x.sector)}</div>
+      <div class="detail">${esc(x.rose)} of ${esc(x.members)} rose</div></div><div class="right num ${tone(x.average)}">${pct(x.average, 1)}</div></div>`).join("");
+  return panel(`What moved the market, ${dayShort(m.day)}`, `<p style="margin:0 0 12px">${esc(m.summary)}</p>
+    <div class="grid">
+      <div><div class="section-h">Widest industry moves <span class="aside">average member</span></div><div class="rows">${sectors}</div></div>
+      <div><div class="section-h">Biggest gainers</div><div class="rows">${(m.gainers || []).map(mover).join("")}</div>
+        <div class="section-h">Biggest fallers</div><div class="rows">${(m.losers || []).map(mover).join("")}</div></div>
+    </div>
+    <div class="big-note" style="margin-top:8px">NIFTY 500 members only, from NSE's closing prices, filings and FII/DII figures. These moved together on the day; they are not proven causes.</div>`);
 }
 
 /* "4 quote days ... need 60" -> {have: 4, need: 60}; null when a check carries no count */
@@ -474,12 +549,16 @@ function healthStrip(snap, waiting) {
     fresh ? `up to date${st ? ` · ${esc(st.runner)}` : ""}` : `waiting for ${esc(dayShort(expected))}`);
   const rec = recorderStatus(snap), quotes = checkCount(readinessCheck(snap, "observed_bid_ask"));
   const recFresh = rec?.last && rec.last >= expected;
-  const quote = tile(!rec ? "plain" : recFresh ? "good" : "warn", "Quote recorder",
+  const live = liveRecorder(snap.heartbeats, new Date());
+  const quote = tile(live?.kind === "bad" ? "bad" : !rec ? "plain" : recFresh ? "good" : "warn", "Quote recorder",
     rec ? esc(dayShort(rec.last)) : "–",
-    quotes ? `${quotes.have} of ${quotes.need} full days` : "no report yet");
+    (live ? `${esc(live.text)} · ` : "") + (quotes ? `${quotes.have} of ${quotes.need} full days` : "no report yet"));
   const paper = checkCount(readinessCheck(snap, "paper_trading_history"));
-  const record = tile("plain", "Paper record", paper ? `${paper.have} <small>of ${paper.need}</small>` : "–",
-    paper ? `${Math.max(0, paper.need - paper.have)} sessions to go` : "sessions");
+  const dec = st?.decision;
+  const record = tile(dec?.reading === "STOP" ? "warn" : "plain", "Paper record",
+    paper ? `${paper.have} <small>of ${paper.need}</small>` : "–",
+    (paper ? `${Math.max(0, paper.need - paper.have)} sessions to go` : "sessions")
+      + (dec ? ` · reads ${esc(dec.reading.toLowerCase())}` : ""));
   const decide = tile(waiting ? "warn" : "good", "Your decisions", String(waiting),
     waiting ? "orders need your OK before 09:15" : "nothing to approve");
   return `<div class="health" aria-label="Status at a glance">${data}${quote}${record}${decide}</div>`;
@@ -493,6 +572,11 @@ function roadToLive(snap) {
     paper_drawdown_controlled: "Paper worst fall under 15%", shadow_fills_at_real_quotes: "Fills checked against real quotes",
     ai_reviewer_evaluated: "AI reviewer (if used)", broker_reconciliation_and_idempotent_execution: "Safe order placement built",
     explicit_live_opt_in: "Your go-ahead" };
+  const dec = latestStatus(snap)?.decision;
+  const verdictKind = { CONTINUE: "good", CANDIDATE: "good", STOP: "bad", "ACCEPT THE INDEX": "warn" };
+  const decisionRow = dec ? `<div class="row wrap"><div class="grow"><div class="title">The paper decision at ${esc(dec.checkpoint)} sessions</div>
+      <div class="detail">${dec.verdict === "TOO EARLY" ? `${esc(dec.sessions)} of ${esc(dec.checkpoint)} sessions. If decided today: ` : ""}${esc(dec.reasons.join("; "))}. Rules fixed in advance (${esc(dec.version)}): stop if 10 points behind the NIFTY 500, halted, or real fills cost too much; nothing is promoted before 250 sessions.</div></div>
+      <div class="right">${chip(dec.verdict === "TOO EARLY" ? dec.reading : dec.verdict, verdictKind[dec.verdict === "TOO EARLY" ? dec.reading : dec.verdict] || "plain")}</div></div>` : "";
   const rows = ready.checks.map((c) => {
     const n = checkCount(c);
     return `<div class="row"><div class="grow"><div class="title">${esc(label[c.name] || c.name.replaceAll("_", " "))}</div>
@@ -500,7 +584,7 @@ function roadToLive(snap) {
       <div class="right">${c.passed ? chip("Done", "good") : chip("Open", "plain")}</div></div>`;
   }).join("");
   const done = ready.checks.filter((c) => c.passed).length;
-  return panel("Road to live", `<div class="rows">${rows}</div>
+  return panel("Road to live", `<div class="rows">${decisionRow}${rows}</div>
     <div class="big-note" style="margin-top:6px">Real orders stay blocked until every line is done. Computed from the data on disk; the app cannot change it.</div>`,
     `${done} of ${ready.checks.length} done`);
 }
@@ -531,8 +615,22 @@ function forwardTests(snap) {
     </div>`;
   }).join("");
   return panel("Forward tests", `<div class="lb">${rows}</div>
-    <div class="big-note" style="margin-top:8px">Ranked by return minus the NIFTY 500 over the same sessions. A test counts only after 250 sessions, and must beat both indices then; early leads are mostly noise.</div>`,
+    <div class="big-note" style="margin-top:8px">Ranked by return minus the NIFTY 500 over the same sessions. A test counts only after 250 sessions, and must beat both indices then; early leads are mostly noise.</div>
+    ${allocatorRows(latestStatus(snap)?.allocator)}`,
     `${tests.length} accounts`);
+}
+
+/* H53: the same money split equally between the six paper strategies, or tilted monthly toward the ones beating the index. */
+const ALLOC_LABEL = { main: "Main account", h17: "H20", h29a: "H30", h31a: "H32", h34a: "H35", h36d: "H37" };
+function allocatorRows(a) {
+  if (!a) return "";
+  const w = Object.entries(a.weights || {}).sort((x, y) => y[1] - x[1])
+    .map(([k, v]) => `${esc(ALLOC_LABEL[k] || k)} ${pctPlain(v)}`).join(" · ");
+  return `<div class="section-h">All six together (H53) <span class="aside">since ${esc(dayShort(a.first_day))}, ${esc(a.sessions)}/${esc(a.verdict_after)} sessions</span></div>
+    <div class="rows">
+      <div class="row"><div class="grow"><div class="title">Split equally, reset monthly</div></div><div class="right num ${tone(a.equal_return)}">${pct(a.equal_return)}</div></div>
+      <div class="row wrap"><div class="grow"><div class="title">Tilted toward the ones beating the index</div><div class="detail">This month: ${w}</div></div><div class="right num ${tone(a.tilted_return)}">${pct(a.tilted_return)}</div></div>
+    </div>`;
 }
 
 function journalSummary(snap) {
@@ -602,7 +700,27 @@ function viewBook(snap) {
       <div class="row"><div class="grow"><div class="title">Invested</div></div><div class="right num">${pctPlain(1 - cashShare)}</div></div>
       <div class="row"><div class="grow"><div class="title">Unrealised P&L</div></div><div class="right num ${tone(tot.gain)}">${rsSigned(tot.gain)}</div></div>
     </div>`);
-  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}<div class="grid">${risk}${conc}</div>`;
+  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}<div class="grid">${risk}${conc}</div>${badDays(snap)}`;
+}
+
+/* How bad a bad day or a past crash could be for today's holdings (portfolio-risk-v1): information, not a limit. */
+function badDays(snap) {
+  const r = (latestStatus(snap) || {}).risk;
+  if (!r) return panel("How bad could it get", `<div class="empty">Appears after the next daily run publishes a machine report.</div>`);
+  const loss = (v) => (isNum(v) ? `−${(v * 100).toFixed(1)}%` : "–");
+  const subNote = (v) => (v > 0.005 ? `<span class="sec">${pctPlain(v)} had no price then; given the index's move</span>` : "");
+  const varRows = [["95", "1 day in 20"], ["99", "1 day in 100"]].filter(([k]) => r.var?.[k]).map(([k, label]) => {
+    const v = r.var[k];
+    return `<div class="row"><div class="grow"><div class="title">A bad day, ${label}</div><div class="detail">average when it is worse: ${loss(v.cvar)} (${rsSigned(-v.cvar_rupees)})</div></div>
+      <div class="right"><div class="num down">${loss(v.var)}</div><div class="sec num">${rsSigned(-v.var_rupees)}</div></div></div>`;
+  }).join("");
+  const stressRows = (r.stress || []).map((x) => `<div class="row wrap"><div class="grow"><div class="title">${esc(x.name)}</div>
+      <div class="detail">NIFTY 500 ${pct(x.index, 1)} · ${esc(dayShort(x.start))} ${esc(x.start.slice(0, 4))} to ${esc(dayShort(x.end))} ${esc(x.end.slice(0, 4))}</div>${subNote(x.substituted)}</div>
+      <div class="right"><div class="num ${tone(x.portfolio)}">${pct(x.portfolio, 1)}</div><div class="sec num">${rsSigned(x.rupees)}</div></div></div>`).join("");
+  return `<div class="grid">${panel("A bad day", `<div class="rows">${varRows}</div>
+      <div class="big-note" style="margin-top:8px">Today's holdings replayed over the last ${esc(r.sessions)} sessions' real price moves. Cash (${pctPlain(1 - r.invested)}) is counted as not moving. Past days, not a forecast.</div>`)}
+    ${panel("If a past crash happened again", `<div class="rows">${stressRows}</div>
+      <div class="big-note" style="margin-top:8px">Today's holdings with each stock's own move over the crash. Stock prices start in 2015, so 2008 cannot be replayed.</div>`)}</div>`;
 }
 
 function viewOrders(snap) {
@@ -720,7 +838,51 @@ function viewSystem(snap) {
         <div class="right inline"><button class="btn" type="button" data-act="change-token">Change</button><button class="btn" type="button" data-act="signout">Sign out</button></div></div>
       <div class="row"><div class="grow"><div class="title">App</div><div class="detail">${APP_VERSION} · paper money only, with no way to place real orders</div></div></div>
     </div>`);
-  return `<div class="grid">${runPanel}${history}</div><div class="grid">${machines}</div>${settings}`;
+  return `${devicesPanel(snap)}<div class="grid">${runPanel}${history}</div><div class="grid">${machines}</div>${settings}`;
+}
+
+/* The ML account (H55) as the machines report it: newest report wins for dates; capability per machine. */
+function mlInfo(snap) {
+  const reports = Object.values(snap.statuses || {}).filter((s) => s.ml).sort(newestFirst);
+  if (!reports.length) return null;
+  const best = reports.find((r) => r.ml.next) || reports[0];
+  const last = reports.map((r) => r.ml.last_session).filter(Boolean).sort().pop() || null;
+  return { next: best.ml.next, lastDate: best.ml.last_date, lastSession: last,
+           capable: Object.fromEntries(reports.map((r) => [r.runner, r.ml])) };
+}
+const istDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600e3 + offsetDays * 86400e3).toISOString().slice(0, 10);
+
+/* A banner on the Desk the evening before and on the day of an ML rebalance, until a machine has run it. */
+function mlBanner(snap) {
+  const m = mlInfo(snap);
+  if (!m?.next) return "";
+  const today = istDate(), tomorrow = istDate(1);
+  if (m.next === today && !(m.lastSession && m.lastSession >= today))
+    return `<div class="alert warn"><b>Today is an ML rebalance date (H55).</b> Keep the Mac on and awake at 19:30, or the Nord 2 on, charging and on Wi-Fi at 21:00. Either one runs it.</div>`;
+  if (m.next === tomorrow)
+    return `<div class="alert"><b>Tomorrow (${esc(dayShort(m.next))}) is an ML rebalance date.</b> Make sure the Mac or the Nord 2 will be on in the evening.</div>`;
+  return "";
+}
+
+/* Who does what: the three devices and what each must be doing. */
+function devicesPanel(snap) {
+  const st = snap.statuses || {};
+  const seen = (name) => st[name] ? `last report ${esc(when(st[name].generated_at))}` : "no report yet";
+  const ml = mlInfo(snap);
+  const mlCap = (name) => !ml?.capable?.[name] ? "" : ml.capable[name].capable ? chip("Runs the ML account", "good")
+    : `<span class="sec">ML: ${esc(ml.capable[name].why)}</span>`;
+  const row = (title, role, name) => `<div class="row wrap"><div class="grow"><div class="title">${title}</div><div class="detail">${role}</div>
+      ${name ? `<div class="detail">${seen(name)}</div>` : ""}</div><div class="right">${name ? mlCap(name) : ""}</div></div>`;
+  return panel("Who does what", `<div class="rows">
+      ${row("Galaxy S24 (your phone)", "Reads this Desk and gets every ntfy alert. Approve the FYERS login from here each morning before 09:15.", null)}
+      ${row("OnePlus Nord 2", "Records quotes 09:15-15:30 (keep it charging, on Wi-Fi, Termux open). Runs the daily job at 21:00 and the ML account when the Mac did not. Optional AI model after 15:45.", "phone")}
+      ${row("Mac", "Runs the daily job at 19:30 and the ML account first; trains the ML model on rebalance evenings; backs up the evidence.", "mac")}
+      ${row("GitHub", "Backup runs at 20:15, 22:00 and 07:00; sends the ML reminders and checks the Nord 2's recorder during the session.", "github")}
+    </div>
+    ${ml ? `<div class="section-h">ML account (H55)</div><div class="rows">
+      <div class="row"><div class="grow"><div class="title">Next rebalance</div><div class="detail">Every 21 sessions; reminders the evening before, at 09:00 and at 18:30</div></div><div class="right num">${esc(ml.next ? day(ml.next) : "–")}</div></div>
+      <div class="row"><div class="grow"><div class="title">Last session processed</div></div><div class="right num">${esc(ml.lastSession ? day(ml.lastSession) : "not opened yet")}</div></div>
+    </div>` : ""}`);
 }
 
 /* Daily candles with the 50- and 200-day averages, volume, RSI(14) and the account's own fills marked. */
@@ -806,6 +968,29 @@ function companyCard(card) {
     <div class="big-note">From the company's NSE filings, using only what was published by the last close (latest published ${esc(day(card.published))}). Revenue growth compares with the same quarter a year earlier. A dash means the filings don't support that figure; nothing is estimated.</div>`;
 }
 
+const rupeesShort = (v) => {
+  if (!isNum(v)) return "–";
+  const a = Math.abs(v);
+  const text = a >= 1e7 ? `${(a / 1e7).toFixed(a >= 1e9 ? 0 : 1)} cr` : a >= 1e5 ? `${(a / 1e5).toFixed(1)} lakh` : inr0.format(a);
+  return (v < 0 ? "−" : "") + "₹" + text;
+};
+const INSIDER_GROUP = { PROMOTER: "promoter", DIRECTOR: "director", KMP: "key manager" };
+
+/* Open-market trades by the company's promoters, directors and key managers: information, not a signal (H48). */
+function insiderCard(card) {
+  if (!card) return "";
+  const head = `<div class="section-h">Insider trades <span class="aside">last ${esc(card.days)} days</span></div>`;
+  const note = `<div class="big-note">Open-market buying and selling by promoters, directors and key managers, as disclosed to NSE. Shown for information: whether it helps pick stocks is test H48.</div>`;
+  if (!card.trades) return `${head}<div class="empty">None disclosed since ${esc(day(card.from))}.</div>${note}`;
+  const net = card.bought - card.sold;
+  const stat = (label, value, cls = "") => `<div><div class="label">${esc(label)}</div><div class="num ${cls}">${value}</div></div>`;
+  const rows = (card.latest || []).map((t) => `<div class="row wrap"><div>${chip(t.side, t.side === "BUY" ? "good" : "bad")}</div>
+      <div class="grow"><div class="title">${esc(t.person || "Not named")}</div><div class="detail">${esc(INSIDER_GROUP[t.group] || "insider")} · disclosed ${esc(dayShort(t.disclosed))}</div></div>
+      <div class="right num">${rupeesShort(t.value)}</div></div>`).join("");
+  return `${head}<div class="stats">${stat("Bought", rupeesShort(card.bought))}${stat("Sold", rupeesShort(card.sold))}${stat("Net", rupeesShort(net), tone(net))}</div>
+    <div class="rows">${rows}</div>${card.trades > (card.latest || []).length ? `<div class="muted" style="font-size:12.5px">Latest ${(card.latest || []).length} of ${esc(card.trades)} trades.</div>` : ""}${note}`;
+}
+
 /* One stock: price chart, returns, the position, and the latest proposal with its decision. */
 function stockSheet(snap, symbol) {
   const info = stockOf(snap, symbol);
@@ -829,9 +1014,14 @@ function stockSheet(snap, symbol) {
     : `<div class="empty">The price chart appears after the next daily run publishes a machine report.</div>`;
   const stat = (label, value, cls = "") => `<div><div class="label">${esc(label)}</div><div class="num ${cls}">${value}</div></div>`;
   const x = holding ? exitStanding(snap, holding.rank) : null;
+  // the buy that opened this position: the filled BUY whose fill day is the position's entry day
+  const opener = holding ? proposals(snap).find((p) => p.symbol === symbol && p.side === "BUY" && p.status === "FILLED"
+    && p.fill_day === holding.entry) : null;
   const position = holding ? `<div class="section-h">Your position</div><div class="rows">
       <div class="row"><div class="grow">Quantity × average cost</div><div class="right num">${esc(holding.qty)} × ${rs2(holding.avg)}</div></div>
       <div class="row"><div class="grow">Bought</div><div class="right num">${esc(day(holding.entry))}${holding.entryPrice ? ` at ${rs2(holding.entryPrice)}` : ""}</div></div>
+      ${opener ? `<div class="row wrap"><div class="grow">Why it was bought</div><div class="right detail">${esc(opener.reason)} (signal ${esc(dayShort(opener.signal_day))})</div></div>` : ""}
+      ${holding.held !== null ? `<div class="row"><div class="grow">Held</div><div class="right num">${esc(holding.held)} days</div></div>` : ""}
       <div class="row"><div class="grow">P&L</div><div class="right num ${tone(holding.gain)}">${rsSigned(holding.gain)} (${pct(holding.gainPct)})</div></div>
       <div class="row"><div class="grow">Today</div><div class="right num ${tone(holding.dayGain)}">${rsSigned(holding.dayGain)}</div></div>
       <div class="row"><div class="grow">Weight</div><div class="right num">${pctPlain(holding.weight)}</div></div>
@@ -857,7 +1047,7 @@ function stockSheet(snap, symbol) {
       <div class="stats">${stat("1 month", pct(ret(21), 1), tone(ret(21)))}${stat("3 months", pct(ret(63), 1), tone(ret(63)))}${stat("6 months", pct(ret(closes.length - 1), 1), tone(ret(closes.length - 1)))}
         ${stat("6-month high", hi ? inr2.format(hi) : "–")}${stat("6-month low", lo ? inr2.format(lo) : "–")}${stat("From high", hi && last ? pct(last / hi - 1, 1) : "–", hi && last < hi ? "down" : "")}</div>
       <div class="big-note">NSE daily prices, adjusted for splits and bonuses from the corporate-action records; volume as traded.</div>
-      ${order}${position}${companyCard(info?.company)}${past}
+      ${order}${position}${companyCard(info?.company)}${insiderCard(info?.insider)}${past}
     </div></div>`;
 }
 

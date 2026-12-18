@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v14";
+const APP_VERSION = "desk-app-v15";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -893,7 +893,7 @@ function mlInfo(snap) {
   if (!reports.length) return null;
   const best = reports.find((r) => r.ml.next) || reports[0];
   const last = reports.map((r) => r.ml.last_session).filter(Boolean).sort().pop() || null;
-  return { next: best.ml.next, lastDate: best.ml.last_date, lastSession: last,
+  return { next: best.ml.next, lastDate: best.ml.last_date, lastSession: last, approximate: !!best.ml.approximate,
            capable: Object.fromEntries(reports.map((r) => [r.runner, r.ml])) };
 }
 const istDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600e3 + offsetDays * 86400e3).toISOString().slice(0, 10);
@@ -903,10 +903,11 @@ function mlBanner(snap) {
   const m = mlInfo(snap);
   if (!m?.next) return "";
   const today = istDate(), tomorrow = istDate(1);
+  const rough = m.approximate ? " (NSE's holiday calendar could not be read, so this date may be off by a holiday)" : "";
   if (m.next === today && !(m.lastSession && m.lastSession >= today))
-    return `<div class="alert warn"><b>Today is an ML rebalance date (H55).</b> Keep the Mac on and awake at 19:30, or the Nord 2 on, charging and on Wi-Fi at 21:00. Either one runs it.</div>`;
+    return `<div class="alert warn"><b>Today is an ML rebalance date (H55).</b> Keep the Mac on and awake at 19:30, or the Nord 2 on, charging and on Wi-Fi at 21:00. Either one runs it.${esc(rough)}</div>`;
   if (m.next === tomorrow)
-    return `<div class="alert"><b>Tomorrow (${esc(dayShort(m.next))}) is an ML rebalance date.</b> Make sure the Mac or the Nord 2 will be on in the evening.</div>`;
+    return `<div class="alert"><b>Tomorrow (${esc(dayShort(m.next))}) is an ML rebalance date.</b> Make sure the Mac or the Nord 2 will be on in the evening.${esc(rough)}</div>`;
   return "";
 }
 

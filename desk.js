@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v12";
+const APP_VERSION = "desk-app-v14";
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -359,7 +359,7 @@ function marketStrip(snap) {
     <div class="mkt"><div class="label">Breadth</div><div class="value num">${pctPlain(breadth)}</div>
       <div class="sub">${snap.summary.gate_open ? `<span class="up">buys allowed</span>` : `<span class="down">buys blocked</span>`}</div></div></div>`;
 }
-const verdictChip = (status) => chip(status, { "NO SIGNAL": "bad", "NOT SUPPORTED": "bad", "INSUFFICIENT DATA": "warn", SIGNAL: "good", SUPPORTED: "good" }[status] || "plain");
+const verdictChip = (status) => chip(status, { "NO SIGNAL": "bad", "NOT SUPPORTED": "bad", "INSUFFICIENT DATA": "warn", VOID: "warn", SIGNAL: "good", SUPPORTED: "good" }[status] || "plain");
 const bar = (fraction, cls = "") => `<div class="bar ${cls}"><span style="width:${Math.max(0, Math.min(1, fraction || 0)) * 100}%"></span></div>`;
 const panel = (title, body, aside = "") => `<div class="panel"><h2><span>${esc(title)}</span>${aside ? `<span class="aside">${aside}</span>` : ""}</h2>${body}</div>`;
 const kpi = (label, value, sub = "", cls = "", valueCls = "") =>
@@ -795,7 +795,53 @@ function viewResearch(snap) {
       <div class="section-h" style="margin-top:12px">Not built</div><div class="rows">${list("open")}</div>
       <details style="margin-top:8px"><summary>Done (${c.done})</summary><div class="rows">${list("done")}</div></details>`, `${total} items`);
   }
-  return `<div class="grid">${signals}${hypPanel}</div><div class="grid">${readyPanel}${planPanel}</div>`;
+  return `<div class="grid">${signals}${hypPanel}</div><div class="grid">${readyPanel}${planPanel}</div>${divergencePanel(snap)}${orderShadowPanel(snap)}${allocationPanel(snap)}`;
+}
+
+/* Research vs paper vs the recorded quote (paper-divergence-v1): is the cost and fill model honest? */
+function divergencePanel(snap) {
+  const rows = latestStatus(snap)?.divergence;
+  if (!rows?.length) return "";
+  const labels = Object.fromEntries((latestStatus(snap)?.forward_tests || []).map((t) => [t.name, t.label]));
+  const money = (v) => (N(v) === null ? "n/a" : rs(N(v)));
+  const body = rows.map((r) => {
+    const a = r.attribution || {};
+    const gap = r.quote_gap_fills ? `${pct(N(r.quote_gap_mean), 2)} over ${r.quote_gap_fills} fills with a quote` : "no recorded quote beside a fill yet";
+    return `<div class="row wrap"><div class="grow"><div class="title">${esc(r.name === "main" ? "Main account" : labels[r.name] || r.name)}</div>
+      <div class="detail">${r.fills} fills · signal close to open ${pct(N(r.signal_decay_mean), 2)} on average · open to real quote ${esc(gap)}</div>
+      <div class="detail">${a.trades} closed trades: signal ${money(a.signal)}, overnight moves ${money(a.overnight)}, costs ${money(a.costs)}, booked ${money(a.gain)}</div>
+      <div class="detail">turnover ${N(r.turnover) === null ? "n/a" : N(r.turnover).toFixed(1) + "x a year"} · cash ${pctPlain(N(r.cash_share))} of the account</div></div></div>`;
+  }).join("");
+  return panel("Research vs paper vs real quotes", `<div class="rows">${body}</div>
+    <div class="big-note" style="margin-top:8px">Research and paper both fill at the next open. Positive figures are costs: how much worse the open was than the signal's close, and how much worse the recorded ask or bid was than the open. The research cost model charges no spread, so the quote gap is what it leaves out. Market impact is not modelled.</div>`);
+}
+
+/* Order-level shadow (order-shadow-v1, H64): what each way of working a real order would have paid. */
+function orderShadowPanel(snap) {
+  const s = latestStatus(snap)?.order_shadow;
+  if (!s) return "";
+  const names = { MARKETABLE: "Cross the spread at 09:16", PASSIVE_MID: "Limit at the mid, 30 minutes", TWAP_30: "Average over 09:16-09:45" };
+  const rows = (s.styles || []).map((r) => `<tr><td class="text">${esc(names[r.style] || r.style)}</td><td class="num">${r.orders}</td>
+    <td class="num">${pct(N(r.mean_cost), 3)}</td><td class="num">${r.style === "MARKETABLE" ? "-" : pct(N(r.mean_vs_marketable), 3)}</td></tr>`).join("");
+  const verdict = s.chosen ? `Rule decided: ${esc(names[s.chosen] || s.chosen)}` : `${s.covered} of ${s.minimum_orders} orders needed before the rule decides`;
+  return panel("How a real order would have filled", `<div class="big-note">${s.covered} of ${s.orders} paper orders had a quote recorded that morning. Resting limit filled ${s.passive_fill_rate == null ? "n/a" : pctPlain(N(s.passive_fill_rate))} of the time.</div>
+    <div class="tablewrap" style="margin-top:8px"><table><thead><tr><th class="text">Style</th><th>Orders</th><th>Cost vs open</th><th>vs crossing</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="big-note" style="margin-top:8px">${verdict}. Positive figures are costs. A touch of the limit counts as a fill, so the limit style is shown at its best.</div>`);
+}
+
+/* Fixed asset-class mixes tracked forward from 2026-12-31 (allocation-tracker-v1): information, no orders. */
+function allocationPanel(snap) {
+  const t = latestStatus(snap)?.allocations;
+  if (!t) return "";
+  const body = (t.mixes || []).map((m) => {
+    if (m.status !== "tracking") return `<div class="row"><div class="grow"><div class="title">${esc(m.name)}</div><div class="detail">${esc(m.status)}</div></div></div>`;
+    const sleeves = (m.sleeves || []).map((s) => `${esc(s.asset)} ${pctPlain(N(s.weight))} (target ${pctPlain(N(s.target), 0)})`).join(" · ");
+    return `<div class="row"><div class="grow"><div class="title">${esc(m.name)}</div>
+      <div class="detail">${pct(N(m.value) - 1, 2)} since ${esc(t.start)} over ${m.months} months · after tax if sold ${pct(N(m.after_tax_if_sold) - 1, 2)} · worst fall ${pctPlain(N(m.worst_fall))}</div>
+      <div class="detail">${sleeves}</div></div></div>`;
+  }).join("");
+  return panel("Asset-class mixes (forward, information)", `<div class="rows">${body}</div>
+    <div class="big-note" style="margin-top:8px">Each asset class is a separate sleeve with its own fund, lots and tax rule; the mix is rebalanced every March. Values are month-end NAVs and index closes, so a month's falls inside it are not seen. Nothing is traded.</div>`);
 }
 
 function viewSystem(snap) {

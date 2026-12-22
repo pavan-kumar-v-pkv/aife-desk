@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v15";
+const APP_VERSION = "desk-app-v16";   // v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -180,7 +180,9 @@ async function loadSnapshot(gh) {
   if (statusDir.ok && Array.isArray(statusDir.value)) {
     const files = statusDir.value.filter((f) => f.name.endsWith(".json"));
     const loaded = await Promise.all(files.map((f) => settle(gh.json(f.path))));
-    loaded.forEach((r, i) => { if (r.ok) statuses[files[i].name.replace(/\.json$/, "")] = r.value; });
+    // only the machines' own reports (they name their runner); live_drill.json, order_shadow.json and the like
+    // in the same folder are read through those reports, and have no runner to sort or show by
+    loaded.forEach((r, i) => { if (r.ok && r.value?.runner) statuses[files[i].name.replace(/\.json$/, "")] = r.value; });
   }
   const heartbeats = [];
   if (beatDir.ok && Array.isArray(beatDir.value)) {
@@ -188,6 +190,13 @@ async function loadSnapshot(gh) {
     const loaded = await Promise.all(files.map((f) => settle(gh.json(f.path, HEARTBEAT_BRANCH))));
     loaded.forEach((r) => { if (r.ok) heartbeats.push(r.value); });
   }
+  // each forward account's summary, trimmed to what the Strategies and Risk screens use (about 43 KB each)
+  const names = [...new Set(Object.values(statuses).flatMap((st) => (st.forward_tests || []).map((t) => t.name)).concat(["h50"]))];
+  const keep = ["strategy_id", "equity", "initial_capital", "cash", "return_since_start", "drawdown", "halted", "halt_reason",
+                "equity_curve", "positions", "sector_exposure", "risk_limits", "signal_day"];
+  const fwd = await Promise.all(names.map((n) => settle(gh.json(`data/paper/${n}/summary.json`))));
+  const forward = {};
+  fwd.forEach((r, i) => { if (r.ok) forward[names[i]] = Object.fromEntries(keep.map((k) => [k, r.value[k]])); });
   const signalDay = summary.value.signal_day;
   const decisions = signalDay ? await settle(gh.json(`data/decisions/${signalDay}.json`)) : { ok: false };
   return {
@@ -201,6 +210,7 @@ async function loadSnapshot(gh) {
               "India VIX": vix.ok ? parseCloses(vix.value) : {} },
     decisions: decisions.ok ? decisions.value : { version: DECISIONS_VERSION, decisions: {} },
     statuses,
+    forward,
     heartbeats,
     quoteDays: quoteDir.ok && Array.isArray(quoteDir.value)
       ? quoteDir.value.filter((f) => f.type === "dir" && /^\d{4}-\d{2}-\d{2}$/.test(f.name)).map((f) => f.name) : null,
@@ -493,8 +503,10 @@ function viewDesk(snap) {
         <div class="right">${chip("Paper only", "warn")}</div></div>
     </div>`);
 
-  return `${mlBanner(snap)}${healthStrip(snap, waiting)}${marketStrip(snap)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
-    <div class="grid">${chart}${orders}</div>${whyMarketMoved(snap)}${newsPanel(snap)}${forwardTests(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
+  const pnl = panel("Daily change", dailyPnlChart(curve), "last 30 sessions");
+  return `${mlBanner(snap)}${healthStrip(snap, waiting)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
+    <div class="grid">${chart}${pnl}</div>${strategyStrip(snap)}<div class="grid">${orders}${allocationPanel(s)}</div>
+    ${marketStrip(snap)}${whyMarketMoved(snap)}${newsPanel(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
 }
 
 /* Headlines from public RSS feeds (H54): the session's tone and anything naming a holding. Recorded forward only. */
@@ -587,37 +599,6 @@ function roadToLive(snap) {
   return panel("Road to live", `<div class="rows">${decisionRow}${rows}</div>
     <div class="big-note" style="margin-top:6px">Real orders stay blocked until every line is done. Computed from the data on disk; the app cannot change it.</div>`,
     `${done} of ${ready.checks.length} done`);
-}
-
-function forwardTests(snap) {
-  const tests = (latestStatus(snap)?.forward_tests || []).map((t) => {
-    const v = t.versus?.["NIFTY 500"], e = t.versus?.["NIFTY500 EQUAL WEIGHT"];
-    const m = t.versus?.["NIFTY200 MOMENTUM 30"], a = t.versus?.["NIFTY ALPHA 50"];
-    return { ...t, excess: v ? N(v.excess_return) : null, excessEqual: e ? N(e.excess_return) : null,
-             excessMomentum: m ? N(m.excess_return) : null, excessAlpha: a ? N(a.excess_return) : null,
-             sessions: Math.max(...Object.values(t.versus || {}).map((x) => x?.sessions || 0), 0) };
-  }).sort((a, b) => (b.excess ?? -9) - (a.excess ?? -9));
-  if (!tests.length) return "";
-  const scale = Math.max(0.01, ...tests.map((t) => Math.abs(t.excess || 0)));
-  const halts = { h17: true };
-  const rows = tests.map((t, i) => {
-    const ret = N(t.return_since_start), x = t.excess;
-    const width = x === null ? 0 : (Math.abs(x) / scale) * 50;
-    return `<div class="lb-row">
-      <div class="lb-rank num">${i + 1}</div>
-      <div class="lb-name"><div class="title">${esc(t.label)}</div>
-        <div class="detail">${esc(t.holdings)} holdings · ${halts[t.name] ? "halts at a 15% fall" : "no halt"}${t.worst_fall != null ? ` · worst fall ${pctPlain(N(t.worst_fall))}` : ""}${t.halted ? " · halted" : ""}</div></div>
-      <div class="lb-ret num"><span class="${tone(ret)}">${pct(ret)}</span><div class="detail">${rs(N(t.equity))}</div></div>
-      <div class="lb-edge" title="Return minus the NIFTY 500 over the same sessions">
-        <div class="div-bar"><span class="${x >= 0 ? "pos" : "neg"}" style="width:${width}%"></span></div>
-        <div class="detail num">vs NIFTY 500 <span class="${tone(x)}">${pct(x)}</span> · Equal wt <span class="${tone(t.excessEqual)}">${pct(t.excessEqual)}</span>${t.excessMomentum !== null ? ` · Momentum 30 <span class="${tone(t.excessMomentum)}">${pct(t.excessMomentum)}</span>` : ""}${t.excessAlpha !== null ? ` · Alpha 50 <span class="${tone(t.excessAlpha)}">${pct(t.excessAlpha)}</span>` : ""}</div></div>
-      <div class="lb-progress"><div class="progress">${bar(t.sessions / 250)}<span class="num">${t.sessions}/250</span></div></div>
-    </div>`;
-  }).join("");
-  return panel("Forward tests", `<div class="lb">${rows}</div>
-    <div class="big-note" style="margin-top:8px">Ranked by return minus the NIFTY 500 over the same sessions. A test counts only after 250 sessions, and must beat both indices then; early leads are mostly noise.</div>
-    ${allocatorRows(latestStatus(snap)?.allocator)}`,
-    `${tests.length} accounts`);
 }
 
 /* H53: the same money split equally between the six paper strategies, or tilted monthly toward the ones beating the index. */
@@ -867,7 +848,8 @@ function viewSystem(snap) {
     }).join("") || `<div class="empty">No history.</div>`}</div>
     <div class="big-note" style="margin-top:6px">Whichever machine runs first records the session; the others see it's done and stop.</div>`);
 
-  const machines = Object.values(snap.statuses || {}).sort((a, b) => a.runner.localeCompare(b.runner)).map((m) => {
+  const machines = Object.values(snap.statuses || {}).filter((m) => m.runner)
+    .sort((a, b) => String(a.runner).localeCompare(String(b.runner))).map((m) => {
     const rec = m.project?.recorder, data = m.project?.data || [];
     return panel(`Machine: ${m.runner}`, `<div class="big-note">Last report ${esc(when(m.generated_at))}</div>
       ${rec && rec.recorded_days > 0 ? `<div style="margin-top:10px"><div class="inline" style="justify-content:space-between"><b>Quote recorder</b><span class="num">${esc(rec.sealed_days)} of ${esc(rec.target_days)} days</span></div>${bar(rec.sealed_days / rec.target_days)}
@@ -1047,7 +1029,7 @@ function stockSheet(snap, symbol) {
   const latest = props.find((p) => p.signal_day === snap.summary.signal_day);
   const ranked = (snap.summary.top_ranked || []).findIndex((t) => t.symbol === symbol);
   const closes = info?.closes || [];
-  const ret = (n) => (closes.length > n ? closes[closes.length - 1][1] / closes[closes.length - 1 - n][1] - 1 : null);
+  const ret = (n) => (n > 0 && closes.length > n ? closes[closes.length - 1][1] / closes[closes.length - 1 - n][1] - 1 : null);
   const hi = closes.length ? Math.max(...closes.map((c) => c[1])) : null;
   const lo = closes.length ? Math.min(...closes.map((c) => c[1])) : null;
   const last = info?.close ?? holding?.price ?? N(latest?.reference_price);
@@ -1058,7 +1040,9 @@ function stockSheet(snap, symbol) {
   const chart = candles ? candles : closes.length > 1
     ? lineChart([{ name: symbol, color: cssVar("--accent"), area: true, points: closes }],
         { height: 200, fmt: (v) => inr0.format(v), label: `${symbol} closing prices`, ref: entryRef })
-    : `<div class="empty">The price chart appears after the next daily run publishes a machine report.</div>`;
+    : holding
+      ? `<div class="empty">The price chart appears after the next daily run publishes a machine report.</div>`
+      : `<div class="empty">Charts are published for the main account's holdings; this stock is held by another paper account, or no longer held.</div>`;
   const stat = (label, value, cls = "") => `<div><div class="label">${esc(label)}</div><div class="num ${cls}">${value}</div></div>`;
   const x = holding ? exitStanding(snap, holding.rank) : null;
   // the buy that opened this position: the filled BUY whose fill day is the position's entry day
@@ -1152,15 +1136,191 @@ function viewSetup(message = "") {
 }
 
 /* ---------- shell ---------- */
+/* ---------- desk-app-v16: Overview charts, Strategies, Risk ---------- */
+
+/* Every paper account as one record: the main account from the summary, the others from their own summaries
+   (data/paper/<name>/summary.json on the state branch) joined with the machines' forward-test readings. */
+function accounts(snap) {
+  const st = latestStatus(snap) || {};
+  const tests = Object.fromEntries((st.forward_tests || []).map((t) => [t.name, t]));
+  const one = (key, label, s, t) => {
+    if (!s) return null;
+    const curve = (s.equity_curve || []).map(([d, e]) => [d, Number(e)]);
+    const v = t?.versus?.["NIFTY 500"];
+    return { key, label, strategy_id: s.strategy_id, equity: N(s.equity), initial: N(s.initial_capital),
+      ret: N(s.return_since_start), drawdown: N(s.drawdown), worst: t ? N(t.worst_fall) : null,
+      excess: v ? N(v.excess_return) : null, indexRet: v ? N(v.index_return) : null,
+      sessions: v?.sessions ?? curve.length, halted: !!s.halted, halt_reason: s.halt_reason || "",
+      holdings: (s.positions || []).length, cash: N(s.cash), curve, positions: s.positions || [],
+      sectors: s.sector_exposure || {}, limits: s.risk_limits || null, signal_day: s.signal_day };
+  };
+  const card = st.scorecard;
+  const main = one("main", "Main: momentum 12-1", snap.summary, card ? { worst_fall: -N(card.strategy_max_drawdown),
+    versus: { "NIFTY 500": { excess_return: card.excess_return, index_return: card.index_return, sessions: card.sessions } } } : null);
+  const others = Object.entries(snap.forward || {}).map(([k, s]) => one(k, tests[k]?.label || k.toUpperCase(), s, tests[k]));
+  return [main, ...others].filter(Boolean);
+}
+
+function sparkline(curve, { width = 160, height = 40 } = {}) {
+  if (curve.length < 2) return `<div class="spark-empty">building</div>`;
+  const vals = curve.map((p) => p[1]), lo = Math.min(...vals), hi = Math.max(...vals), span = hi - lo || 1;
+  const x = (i) => (i / (curve.length - 1)) * (width - 4) + 2, y = (v) => height - 3 - ((v - lo) / span) * (height - 6);
+  const path = vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const up = vals[vals.length - 1] >= vals[0];
+  const base = y(vals[0]).toFixed(1);
+  return `<svg class="spark ${up ? "up" : "down"}" viewBox="0 0 ${width} ${height}" aria-hidden="true">
+    <line x1="2" x2="${width - 2}" y1="${base}" y2="${base}" class="spark-base"/>
+    <path d="${path}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+    <circle cx="${x(vals.length - 1).toFixed(1)}" cy="${y(vals[vals.length - 1]).toFixed(1)}" r="2.6" fill="currentColor"/></svg>`;
+}
+
+/* Daily change of the account in rupees, one bar a session, the last 30 sessions. */
+function dailyPnlChart(curve) {
+  const days = curve.slice(-31);
+  if (days.length < 2) return `<div class="empty">Bars appear after the account's second session.</div>`;
+  const moves = days.slice(1).map(([d, e], i) => [d, e - days[i][1]]);
+  const W = 640, H = 180, L = 56, R = 10, T = 10, B = 24;
+  const m = Math.max(...moves.map(([, v]) => Math.abs(v)), 1);
+  const y = (v) => T + (1 - (v + m) / (2 * m)) * (H - T - B), zero = y(0);
+  const bw = (W - L - R) / moves.length;
+  const bars = moves.map(([d, v], i) => {
+    const top = Math.min(y(v), zero), h = Math.max(Math.abs(y(v) - zero), 1);
+    return `<rect class="${v >= 0 ? "b-up" : "b-down"}" x="${(L + i * bw + bw * 0.15).toFixed(1)}" y="${top.toFixed(1)}" width="${(bw * 0.7).toFixed(1)}" height="${h.toFixed(1)}"><title>${esc(dayShort(d))}: ${esc(rsSigned(v))}</title></rect>`;
+  }).join("");
+  const ticks = [m, 0, -m].map((v) => `<line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}"/><text x="${L - 6}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${esc(v ? rsSigned(v) : "0")}</text>`).join("");
+  const xl = `<text x="${L}" y="${H - 6}">${esc(dayShort(moves[0][0]))}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${esc(dayShort(moves[moves.length - 1][0]))}</text>`;
+  const ups = moves.filter(([, v]) => v > 0).length;
+  return `<svg class="chart pnl" viewBox="0 0 ${W} ${H}" role="img" aria-label="Daily change in rupees, last ${moves.length} sessions">${ticks}${bars}${xl}</svg>
+    <div class="big-note" style="margin-top:6px">${ups} of ${moves.length} sessions up · best ${esc(rsSigned(Math.max(...moves.map(([, v]) => v))))} · worst ${esc(rsSigned(Math.min(...moves.map(([, v]) => v))))}</div>`;
+}
+
+/* Share of the account per sector, against the account's own sector cap; an unknown sector is shown, never hidden. */
+function allocationPanel(s) {
+  const entries = Object.entries(s.sector_exposure || {}).map(([k, v]) => [k, N(v)]).filter(([, v]) => v > 0);
+  if (!entries.length) return panel("Allocation", `<div class="empty">No holdings yet.</div>`);
+  const cap = N(s.risk_limits?.max_sector_weight);
+  const known = entries.filter(([k]) => k !== "unknown").sort((a, b) => b[1] - a[1]);
+  const unknown = entries.find(([k]) => k === "unknown");
+  const cash = N(s.cash) / N(s.equity);
+  const row = ([name, v], cls = "") => `<div class="alloc-row"><div class="alloc-name">${esc(name)}</div>
+      <div class="alloc-bar ${cls}"><span style="width:${Math.min(100, v * 100 / Math.max(cap || 0.25, known[0]?.[1] || 0, unknown?.[1] || 0, cash || 0))}%"></span>${cap ? `<i style="left:${Math.min(100, cap * 100 / Math.max(cap, known[0]?.[1] || 0, unknown?.[1] || 0, cash || 0))}%" title="sector cap"></i>` : ""}</div>
+      <div class="alloc-val num">${pctPlain(v)}</div></div>`;
+  const over = known.filter(([, v]) => cap && v > cap);
+  return panel("Allocation by sector", `<div class="alloc">${known.map((e) => row(e, cap && e[1] > cap ? "over" : "")).join("")}
+      ${unknown ? row(["Sector not known", unknown[1]], "unknown") : ""}${isNum(cash) ? row(["Cash", cash], "cash") : ""}</div>
+    <div class="big-note" style="margin-top:8px">${cap ? `The line is the sector cap, ${pctPlain(cap, 0)} of the account; it applies to new buys. ` : ""}${unknown ? `${pctPlain(unknown[1], 0)} is in stocks whose sector the engine does not know, so the cap could not judge them.` : ""}${over.length ? ` Over the cap: ${esc(over.map(([k]) => k).join(", "))}.` : ""}</div>`,
+    `${known.length} sectors`);
+}
+
+/* The Overview's one-line view of every account; the Strategies tab has the detail. */
+function strategyStrip(snap) {
+  const list = accounts(snap);
+  if (list.length < 2) return "";
+  return panel("Strategies", `<div class="strip">${list.map((a) => `<button class="strip-card" type="button" data-act="tab" data-key="strategies">
+      <div class="strip-head"><span class="strip-name">${esc(a.key === "main" ? "Main" : a.key.toUpperCase())}</span>${a.halted ? chip("Halted", "bad") : ""}</div>
+      ${sparkline(a.curve, { width: 120, height: 32 })}
+      <div class="strip-foot num"><span class="${tone(a.ret)}">${pct(a.ret, 1)}</span><span class="muted">vs index <span class="${tone(a.excess)}">${pct(a.excess, 1)}</span></span></div>
+    </button>`).join("")}</div>`, `${list.length} paper accounts`);
+}
+
+function viewStrategies(snap) {
+  const list = accounts(snap), st = latestStatus(snap) || {};
+  if (!list.length) return panel("Strategies", `<div class="empty">No account data yet.</div>`);
+  const closes = snap.closes || {};
+  const cards = list.map((a) => {
+    const lim = a.limits || {};
+    const status = a.halted ? chip("Halted", "bad") : chip("Paper", "warn");
+    const reading = a.sessions >= 250 ? chip("Verdict due", "good") : chip(`${a.sessions} of 250 sessions`, "plain");
+    const top = a.positions.slice().sort((x, y) => N(y.value) - N(x.value)).slice(0, 5);
+    // rebased account and index lines for the detail chart
+    const common = a.curve.filter(([d]) => closes[d]);
+    const base = common[0];
+    const series = base ? [
+      { name: "Account", color: cssVar("--accent"), area: true, points: common.map(([d, e]) => [d, (e / base[1]) * 100]) },
+      { name: "NIFTY 500", color: cssVar("--brand"), points: common.map(([d]) => [d, (closes[d] / closes[base[0]]) * 100]) }] : [];
+    return `<article class="scard${a.halted ? " halted" : ""}">
+      <header class="scard-head"><div><div class="scard-name">${esc(a.label)}</div><div class="detail">${esc(a.strategy_id)}</div></div>${status}</header>
+      <div class="scard-body">
+        <div class="scard-nums">
+          <div><div class="label">Value</div><div class="num big">${rs(a.equity)}</div></div>
+          <div><div class="label">Since start</div><div class="num big ${tone(a.ret)}">${pct(a.ret)}</div></div>
+          <div><div class="label">vs NIFTY 500</div><div class="num big ${tone(a.excess)}">${pct(a.excess)}</div></div>
+          <div><div class="label">Worst fall</div><div class="num big">${a.worst !== null ? pctPlain(Math.abs(a.worst)) : "–"}</div></div>
+        </div>
+        ${sparkline(a.curve, { width: 300, height: 56 })}
+      </div>
+      <div class="scard-meta">${reading}<span class="muted">${a.holdings} holdings · cash ${pctPlain(a.cash / a.equity, 0)} ${a.limits ? ` · ${lim.drawdown_halt ? `halts at a ${pctPlain(N(lim.drawdown_halt), 0)} fall` : "no drawdown halt"}` : ""}</span></div>
+      <details class="scard-more"><summary>Chart and holdings</summary>
+        ${series.length ? lineChart(series, { height: 180, fmt: (v) => pct((v - 100) / 100, 1) }) : ""}
+        <div class="rows">${top.map((p) => `<div class="row"><div class="grow"><div class="title">${symBtn(p.symbol)}</div><div class="detail">${esc(p.sector || "sector not known")} · since ${esc(dayShort(p.entry_day))}</div></div>
+          <div class="right num">${rs(N(p.value))}<div class="detail ${tone(N(p.gain))}">${rsSigned(N(p.gain))}</div></div></div>`).join("") || `<div class="empty">No holdings.</div>`}</div>
+        ${a.positions.length > 5 ? `<div class="big-note">Largest 5 of ${a.positions.length}.</div>` : ""}
+      </details>
+    </article>`;
+  }).join("");
+  const ml = st.ml;
+  const mlCard = ml && !(snap.forward || {}).h50 ? `<article class="scard pending"><header class="scard-head"><div><div class="scard-name">Machine-learning ranking (H55)</div>
+      <div class="detail">gradient-boosted ranking, rebalanced every 21 sessions</div></div>${chip("Opens soon", "plain")}</header>
+      <div class="big-note">First trading date ${esc(day(ml.next))}${ml.approximate ? " (approximate: NSE's holiday calendar could not be read)" : ""}. ${ml.capable ? "A machine with full history is ready." : esc(ml.why)}</div></article>` : "";
+  return `<div class="big-note" style="margin:0 2px 12px">Every account is paper money, each running one registered strategy. A strategy is judged only after 250 sessions, against the NIFTY 500 and the equal-weight index; earlier leads are mostly noise.</div>
+    <div class="scards">${cards}${mlCard}</div>${allocatorRows(st.allocator) ? panel("Allocator (information)", allocatorRows(st.allocator)) : ""}`;
+}
+
+/* How much of a limit is used: green under 70%, amber under 100%, red at or over. A count limit such as positions
+   is full in normal running, so `fullIsNormal` keeps it green up to the limit and red only past it. */
+function meter(label, used, limit, show, note = "", fullIsNormal = false) {
+  if (!isNum(used) || !isNum(limit) || limit <= 0) return "";
+  const share = used / limit;
+  const state = fullIsNormal ? (share > 1 ? "bad" : "good") : share >= 1 ? "bad" : share >= 0.7 ? "warn" : "good";
+  return `<div class="meter ${state}"><div class="meter-top"><span>${esc(label)}</span><span class="num">${show(used)} <span class="muted">of ${show(limit)}</span></span></div>
+    <div class="meter-bar"><span style="width:${Math.min(100, share * 100)}%"></span></div>${note ? `<div class="detail">${note}</div>` : ""}</div>`;
+}
+
+function viewRisk(snap) {
+  const st = latestStatus(snap) || {}, list = accounts(snap);
+  const usage = list.map((a) => {
+    const lim = a.limits || {}, weights = a.positions.map((p) => N(p.value) / a.equity);
+    const sectors = Object.entries(a.sectors).filter(([k]) => k !== "unknown").map(([, v]) => N(v));
+    const unknown = N(a.sectors.unknown) || 0;
+    if (!a.limits) return `<div class="risk-acct"><div class="risk-acct-head"><b>${esc(a.label)}</b>${a.halted ? chip("Halted", "bad") : ""}</div>
+      <div class="detail">This account's limits appear after its next evening run. Fall from peak now: ${pctPlain(a.drawdown || 0)} · ${a.holdings} holdings.</div></div>`;
+    return `<div class="risk-acct"><div class="risk-acct-head"><b>${esc(a.label)}</b>${a.halted ? chip("Halted", "bad") : ""}</div>
+      ${lim.drawdown_halt ? meter("Fall from peak", a.drawdown || 0, N(lim.drawdown_halt), (v) => pctPlain(v), "New buys stop at the limit until you resume.") : `<div class="detail">No drawdown halt on this account (a forward test runs through its falls).</div>`}
+      ${meter("Positions", a.holdings, N(lim.max_positions), (v) => String(Math.round(v)), "", true)}
+      ${meter("Largest holding", Math.max(0, ...weights), N(lim.max_weight), (v) => pctPlain(v), "The cap applies when buying; a winner can grow past it.")}
+      ${meter("Largest sector", Math.max(0, ...sectors), N(lim.max_sector_weight), (v) => pctPlain(v), unknown ? `${pctPlain(unknown, 0)} of the account is in stocks with no known sector, outside this check.` : "")}
+      </div>`;
+  }).join("");
+  const r = st.risk;
+  const varRows = r ? ["95", "99"].filter((k) => r.var?.[k]).map((k) => `<div class="row"><div class="grow"><div class="title">${k}% one-day loss limit (VaR)</div>
+      <div class="detail">On ${k === "95" ? "1 day in 20" : "1 day in 100"} the account lost more than this; the average loss beyond it was ${rs(r.var[k].cvar_rupees)}.</div></div>
+      <div class="right num down">${rs(r.var[k].var_rupees)}<div class="detail">${pctPlain(r.var[k].var)}</div></div></div>`).join("") : "";
+  const stress = r ? (r.stress || []).map((x) => `<div class="row"><div class="grow"><div class="title">${esc(x.name)}</div>
+      <div class="detail">Today's holdings through ${esc(day(x.start))} to ${esc(day(x.end))}; NIFTY 500 ${pct(x.index, 1)}${x.substituted > 0.2 ? ` · ${pctPlain(x.substituted, 0)} of the holdings had no prices then and moved with the index` : ""}</div></div>
+      <div class="right num down">${pct(x.portfolio, 1)}<div class="detail">${rs(x.rupees)}</div></div></div>`).join("") : "";
+  const drill = st.live_drill, ready = st.readiness;
+  const safety = `<div class="rows">
+    <div class="row"><div class="grow"><div class="title">Live trading</div><div class="detail">Orders to a broker are switched off in code; every account is paper.</div></div><div class="right">${chip("Off", "plain")}</div></div>
+    <div class="row"><div class="grow"><div class="title">Failure drill</div><div class="detail">${drill ? `${esc(drill.scenarios)} broker-failure scenarios, run ${esc(dayShort(drill.ran_on))}` : "not run yet"}</div></div><div class="right">${drill ? chip(drill.passed ? "Passed" : "Failed", drill.passed ? "good" : "bad") : chip("–", "plain")}</div></div>
+    <div class="row"><div class="grow"><div class="title">Live readiness</div><div class="detail">${ready ? `${ready.checks.filter((c) => c.passed).length} of ${ready.checks.length} checks pass` : "–"}</div></div><div class="right">${ready ? chip(ready.verdict === "LIVE_BLOCKED" ? "Blocked" : ready.verdict, ready.verdict === "LIVE_BLOCKED" ? "warn" : "good") : ""}</div></div>
+    <div class="row"><div class="grow"><div class="title">Surveillance lists</div><div class="detail">Stocks on NSE's ASM/GSM lists are never bought; a holding moved to GSM is sold.</div></div><div class="right num">${Object.entries(snap.summary.surveillance?.counts || {}).map(([k, v]) => `${esc(k.replace("_", " "))} ${esc(v)}`).join("<br>") || "–"}</div></div>
+  </div>`;
+  return `<div class="grid">${panel("Limits in use", usage || `<div class="empty">No account data yet.</div>`, "per account")}
+      <div>${panel("Safety controls", safety)}${r ? panel("If the market moves against you", `<div class="rows">${varRows}${stress}</div>
+        <div class="big-note" style="margin-top:8px">From the main account's holdings on ${esc(day(r.as_of))} over the last ${esc(r.sessions)} sessions. Past falls, not forecasts.</div>`) : ""}</div></div>`;
+}
+
 const ICONS = {
   desk: '<path d="M3 3h8v8H3zM13 3h8v5h-8zM13 10h8v11h-8zM3 13h8v8H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+  strategies: '<path d="M3 17l5-5 4 3 8-8M15 7h5v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  risk: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z M12 8v5M12 16.5h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   book: '<path d="M3 7h18v13H3zM8 7V4h8v3M3 12h18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
   orders: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   research: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   system: '<circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
 };
-const TABS = [["desk", "Desk"], ["book", "Book"], ["orders", "Orders"], ["research", "Research"], ["system", "System"]];
-const VIEWS = { desk: viewDesk, book: viewBook, orders: viewOrders, research: viewResearch, system: viewSystem };
+const TABS = [["desk", "Overview"], ["strategies", "Strategies"], ["book", "Book"], ["orders", "Orders"], ["risk", "Risk"], ["research", "Research"], ["system", "System"]];
+const VIEWS = { desk: viewDesk, strategies: viewStrategies, book: viewBook, orders: viewOrders, risk: viewRisk, research: viewResearch, system: viewSystem };
 const $ = (id) => document.getElementById(id);
 
 function render() {

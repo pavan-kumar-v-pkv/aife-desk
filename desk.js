@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v16";   // v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v18";   // v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -19,7 +19,6 @@ const DEFAULT_REPO = "pavan-kumar-v-pkv/ai-investment-trading-engine";
 const STATE_BRANCH = "paper-state";
 const QUOTES_BRANCH = "quotes";       // sealed quote days only (scripts/sync_quotes.py)
 const HEARTBEAT_BRANCH = "recorder-heartbeat";   // the recorder's live status (src/market_data/heartbeat.py)
-const WORKFLOW = "paper-daily.yml";
 const STALE_AFTER_MS = 5 * 60 * 1000;
 const KEYS = { token: "aife.token", repo: "aife.repo", snapshot: "aife.snapshot", tab: "aife.tab" };
 
@@ -30,7 +29,7 @@ const saved = {
 };
 
 const ui = { tab: saved.get(KEYS.tab) || "desk", snap: null, loading: false, error: null,
-             sort: { key: "value", dir: -1 }, orderFilter: "planned", runMessage: null,
+             sort: { key: "value", dir: -1 }, orderFilter: null,
              stock: null, confirm: null, saving: null, decisionMessage: null, fyers: null };
 
 /* ---------- formatting ---------- */
@@ -123,8 +122,6 @@ class GitHub {
   async json(path, ref) { return JSON.parse(await this.file(path, ref)); }
   dir(path, ref = STATE_BRANCH) { return this.req(`/repos/${this.repo}/contents/${path}?ref=${encodeURIComponent(ref)}`); }
   commits() { return this.req(`/repos/${this.repo}/commits?sha=${STATE_BRANCH}&per_page=15`); }
-  runs() { return this.req(`/repos/${this.repo}/actions/workflows/${WORKFLOW}/runs?per_page=8`); }
-  dispatch() { return this.req(`/repos/${this.repo}/actions/workflows/${WORKFLOW}/dispatches`, { method: "POST", body: { ref: "main" } }); }
   /* {sha, text} of a file on the state branch, or null when it doesn't exist yet */
   async fileWithSha(path) {
     try {
@@ -162,7 +159,7 @@ function parseCloses(csv) {
 
 async function loadSnapshot(gh) {
   const settle = (p) => p.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
-  const [summary, account, index, nifty50, vix, statusDir, commits, runs, hyp, quoteDir, beatDir] = await Promise.all([
+  const [summary, account, index, nifty50, vix, statusDir, commits, hyp, quoteDir, beatDir] = await Promise.all([
     settle(gh.json("data/paper/summary.json")),
     settle(gh.json("data/paper/account.json")),
     settle(gh.file("data/cache/index/NIFTY_500.csv")),
@@ -170,7 +167,6 @@ async function loadSnapshot(gh) {
     settle(gh.file("data/cache/index/INDIA_VIX.csv")),
     settle(gh.dir("data/status")),
     settle(gh.commits()),
-    settle(gh.runs()),
     settle(gh.json("docs/hypotheses.json", "main")),
     settle(gh.dir("data/quotes", QUOTES_BRANCH)),
     settle(gh.dir("data/heartbeat", HEARTBEAT_BRANCH)),
@@ -215,8 +211,6 @@ async function loadSnapshot(gh) {
     quoteDays: quoteDir.ok && Array.isArray(quoteDir.value)
       ? quoteDir.value.filter((f) => f.type === "dir" && /^\d{4}-\d{2}-\d{2}$/.test(f.name)).map((f) => f.name) : null,
     commits: commits.ok ? commits.value : [],
-    runs: runs.ok ? runs.value.workflow_runs || [] : [],
-    runsError: runs.ok ? null : explain(runs.error, "Workflow runs"),
     hypothesesFallback: hyp.ok ? hyp.value : null,
   };
 }
@@ -316,7 +310,7 @@ function exitStanding(snap, rank) {
   if (rank === undefined || !exit) return null;     // summary from before ranks were published
   if (rank === null) return { text: "Not ranked: proposed for sale", kind: "bad", room: 0 };
   const room = 1 - rank / exit;
-  return { text: `Rank ${rank}, sold past ${exit}`, kind: room < 0.2 ? "warn" : "plain", room };
+  return { text: `#${rank}, exit ${exit}`, kind: room < 0.2 ? "warn" : "plain", room };   // short, so the column fits
 }
 const isOpen = (p) => p.status === "APPROVED" || p.status === "AWAITING_USER";
 function decisionOf(snap, id) { return snap.decisions?.decisions?.[id] || null; }
@@ -436,7 +430,7 @@ function viewDesk(snap) {
   const expected = expectedSession();
   if (s.signal_day && s.signal_day < expected)
     alerts.push(`<div class="alert warn"><div><b>No run recorded for ${esc(day(expected))} yet</b> (unless it was a market holiday). The Mac runs at 19:30 and GitHub at 20:15, 22:00 and 07:00. You can start one from System.</div></div>`);
-  const live = liveRecorder(snap.heartbeats, new Date());
+  const live = liveRecorder(snap.heartbeats, new Date(snap.loadedAt));   // as of the download, not now
   if (live?.alert)
     alerts.push(`<div class="alert bad"><div><b>Quote recorder: ${esc(live.text)}.</b> Open Termux on the phone and check <code>tail -3 ~/aife-recorder.log</code>; the watchdog restarts a stopped recorder within 5 minutes, and a missing FYERS login is approved from the morning notification.</div></div>`);
   const rec = recorderStatus(snap);
@@ -531,13 +525,13 @@ function whyMarketMoved(snap) {
   const mover = (x) => `<div class="row"><div class="grow"><div class="title">${symBtn(x.symbol)}</div>
       <div class="detail">${esc(x.sector)}${x.filings?.length ? ` · filed: ${esc(x.filings.slice(0, 2).join("; "))}` : ""}</div></div>
       <div class="right num ${tone(x.change)}">${pct(x.change, 1)}</div></div>`;
-  const sectors = (m.sectors || []).slice(0, 6).map((x) => `<div class="row"><div class="grow"><div class="title">${esc(x.sector)}</div>
+  const sectors = (m.sectors || []).slice(0, 4).map((x) => `<div class="row"><div class="grow"><div class="title">${esc(x.sector)}</div>
       <div class="detail">${esc(x.rose)} of ${esc(x.members)} rose</div></div><div class="right num ${tone(x.average)}">${pct(x.average, 1)}</div></div>`).join("");
   return panel(`What moved the market, ${dayShort(m.day)}`, `<p style="margin:0 0 12px">${esc(m.summary)}</p>
     <div class="grid">
       <div><div class="section-h">Widest industry moves <span class="aside">average member</span></div><div class="rows">${sectors}</div></div>
-      <div><div class="section-h">Biggest gainers</div><div class="rows">${(m.gainers || []).map(mover).join("")}</div>
-        <div class="section-h">Biggest fallers</div><div class="rows">${(m.losers || []).map(mover).join("")}</div></div>
+      <div><div class="section-h">Biggest gainers</div><div class="rows">${(m.gainers || []).slice(0, 3).map(mover).join("")}</div>
+        <div class="section-h">Biggest fallers</div><div class="rows">${(m.losers || []).slice(0, 3).map(mover).join("")}</div></div>
     </div>
     <div class="big-note" style="margin-top:8px">NIFTY 500 members only, from NSE's closing prices, filings and FII/DII figures. These moved together on the day; they are not proven causes.</div>`);
 }
@@ -561,7 +555,7 @@ function healthStrip(snap, waiting) {
     fresh ? `up to date${st ? ` · ${esc(st.runner)}` : ""}` : `waiting for ${esc(dayShort(expected))}`);
   const rec = recorderStatus(snap), quotes = checkCount(readinessCheck(snap, "observed_bid_ask"));
   const recFresh = rec?.last && rec.last >= expected;
-  const live = liveRecorder(snap.heartbeats, new Date());
+  const live = liveRecorder(snap.heartbeats, new Date(snap.loadedAt));   // as of the download, not now
   const quote = tile(live?.kind === "bad" ? "bad" : !rec ? "plain" : recFresh ? "good" : "warn", "Quote recorder",
     rec ? esc(dayShort(rec.last)) : "–",
     (live ? `${esc(live.text)} · ` : "") + (quotes ? `${quotes.have} of ${quotes.need} full days` : "no report yet"));
@@ -636,7 +630,7 @@ function viewBook(snap) {
   const exitCell = (r) => { const x = exitStanding(snap, r.rank); return x ? chip(x.text, x.kind) : "–"; };
   const col = (k, label, cls = "") => `<th class="${cls}" data-act="sort" data-key="${k}" aria-sort="${key === k ? (dir > 0 ? "ascending" : "descending") : "none"}">${esc(label)}${key === k ? (dir > 0 ? " ↑" : " ↓") : ""}</th>`;
   const table = `<div class="tablewrap wide-only"><table>
-      <thead><tr>${col("symbol", "Stock", "text")}${col("qty", "Qty")}${col("avg", "Avg cost")}${col("price", "Last")}${col("dayPct", "Today")}${col("value", "Value")}${col("gain", "P&L")}${col("gainPct", "P&L %")}${col("weight", "Weight")}${col("held", "Held")}${col("rank", "Exit rule", "text")}</tr></thead>
+      <thead><tr>${col("symbol", "Stock", "text")}${col("qty", "Qty")}${col("avg", "Avg cost")}${col("price", "Last")}${col("dayPct", "Today")}${col("value", "Value")}${col("gain", "P&L")}${col("gainPct", "P&L %")}${col("weight", "Weight")}${col("held", "Held")}${col("rank", "Rank", "text")}</tr></thead>
       <tbody>${rows.map((r) => `<tr>
         <td>${symBtn(r.symbol)}<span class="sec">${esc(r.sector)}</span></td>
         <td class="num">${esc(r.qty)}</td><td class="num">${rs2(r.avg)}</td><td class="num">${rs2(r.price)}</td>
@@ -666,42 +660,16 @@ function viewBook(snap) {
     ? `<div class="big-note" style="margin-top:8px">Exit rule: a holding is sold at the next open once its momentum rank falls past ${esc(s.exit_rank)} of ${esc(s.ranked_count)}${s.stops?.stop_loss_pct || s.stops?.trailing_stop_pct ? "" : ". There is no price stop-loss in this strategy"}. Tap a stock for its chart.</div>`
     : `<div class="big-note" style="margin-top:8px">Ranks and the exit rule appear after the next daily run. Tap a stock for its chart.</div>`;
 
-  const exposure = Object.entries(s.sector_exposure || {}).map(([k, v]) => [k, N(v)]).sort((a, b) => b[1] - a[1]);
   const cashShare = N(s.cash) / equity;
-  const unknown = N((s.sector_exposure || {}).unknown) || 0;
   const largest = rows.reduce((m, r) => Math.max(m, r.weight), 0);
-  const risk = panel("Sector exposure", `<div class="stack">
-      ${exposure.map(([k, v]) => `<div><div class="inline" style="justify-content:space-between"><span>${esc(k === "unknown" ? "Sector not known" : k)}</span><span class="num">${pctPlain(v)}</span></div>${bar(v, k === "unknown" ? "brand" : "")}</div>`).join("")}
-      <div><div class="inline" style="justify-content:space-between"><span>Cash</span><span class="num">${pctPlain(cashShare)}</span></div>${bar(cashShare)}</div>
-    </div>
-    ${unknown > 0.25 ? `<div class="alert warn" style="margin-top:12px">${pctPlain(unknown)} of the account is in stocks with no sector on file, so the sector cap can't check them.</div>` : ""}`);
   const conc = panel("Concentration", `<div class="rows">
       <div class="row"><div class="grow"><div class="title">Largest holding</div></div><div class="right num">${pctPlain(largest)}</div></div>
       <div class="row"><div class="grow"><div class="title">Holdings</div></div><div class="right num">${rows.length}</div></div>
       <div class="row"><div class="grow"><div class="title">Invested</div></div><div class="right num">${pctPlain(1 - cashShare)}</div></div>
       <div class="row"><div class="grow"><div class="title">Unrealised P&L</div></div><div class="right num ${tone(tot.gain)}">${rsSigned(tot.gain)}</div></div>
     </div>`);
-  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}<div class="grid">${risk}${conc}</div>${badDays(snap)}`;
-}
-
-/* How bad a bad day or a past crash could be for today's holdings (portfolio-risk-v1): information, not a limit. */
-function badDays(snap) {
-  const r = (latestStatus(snap) || {}).risk;
-  if (!r) return panel("How bad could it get", `<div class="empty">Appears after the next daily run publishes a machine report.</div>`);
-  const loss = (v) => (isNum(v) ? `−${(v * 100).toFixed(1)}%` : "–");
-  const subNote = (v) => (v > 0.005 ? `<span class="sec">${pctPlain(v)} had no price then; given the index's move</span>` : "");
-  const varRows = [["95", "1 day in 20"], ["99", "1 day in 100"]].filter(([k]) => r.var?.[k]).map(([k, label]) => {
-    const v = r.var[k];
-    return `<div class="row"><div class="grow"><div class="title">A bad day, ${label}</div><div class="detail">average when it is worse: ${loss(v.cvar)} (${rsSigned(-v.cvar_rupees)})</div></div>
-      <div class="right"><div class="num down">${loss(v.var)}</div><div class="sec num">${rsSigned(-v.var_rupees)}</div></div></div>`;
-  }).join("");
-  const stressRows = (r.stress || []).map((x) => `<div class="row wrap"><div class="grow"><div class="title">${esc(x.name)}</div>
-      <div class="detail">NIFTY 500 ${pct(x.index, 1)} · ${esc(dayShort(x.start))} ${esc(x.start.slice(0, 4))} to ${esc(dayShort(x.end))} ${esc(x.end.slice(0, 4))}</div>${subNote(x.substituted)}</div>
-      <div class="right"><div class="num ${tone(x.portfolio)}">${pct(x.portfolio, 1)}</div><div class="sec num">${rsSigned(x.rupees)}</div></div></div>`).join("");
-  return `<div class="grid">${panel("A bad day", `<div class="rows">${varRows}</div>
-      <div class="big-note" style="margin-top:8px">Today's holdings replayed over the last ${esc(r.sessions)} sessions' real price moves. Cash (${pctPlain(1 - r.invested)}) is counted as not moving. Past days, not a forecast.</div>`)}
-    ${panel("If a past crash happened again", `<div class="rows">${stressRows}</div>
-      <div class="big-note" style="margin-top:8px">Today's holdings with each stock's own move over the crash. Stock prices start in 2015, so 2008 cannot be replayed.</div>`)}</div>`;
+  const elsewhere = `<div class="big-note" style="margin:0 2px">Allocation by sector is on Overview; limits, a bad day and past crashes are on Risk.</div>`;
+  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}<div class="grid">${conc}</div>${elsewhere}`;
 }
 
 function viewOrders(snap) {
@@ -710,9 +678,11 @@ function viewOrders(snap) {
                     filled: (p) => p.status === "FILLED", all: () => true };
   const counts = Object.fromEntries(Object.entries(filters).map(([k, f]) => [k, all.filter(f).length]));
   const labels = { planned: "Planned", blocked: "Blocked", filled: "Filled", all: "All" };
+  // open on what has entries: the next session's orders when there are any, else the fills
+  const current = ui.orderFilter || (counts.planned ? "planned" : "filled");
   const seg = `<div class="seg" role="group" aria-label="Filter orders">${Object.keys(filters).map((k) =>
-    `<button type="button" data-act="filter" data-key="${k}" aria-pressed="${ui.orderFilter === k}">${labels[k]} <span class="num">${counts[k]}</span></button>`).join("")}</div>`;
-  const shown = all.filter(filters[ui.orderFilter]);
+    `<button type="button" data-act="filter" data-key="${k}" aria-pressed="${current === k}">${labels[k]} <span class="num">${counts[k]}</span></button>`).join("")}</div>`;
+  const shown = all.filter(filters[current]);
   const byDay = {};
   for (const p of shown) (byDay[p.signal_day] ||= []).push(p);
   const groups = Object.entries(byDay).map(([d, ps]) => `<div class="panel"><h2><span>Signal of ${esc(day(d))}</span><span class="aside">${ps.length}</span></h2><div class="rows">
@@ -728,7 +698,7 @@ function viewOrders(snap) {
           <div class="detail">${esc(p.reason)}${p.status_reason && p.status_reason !== "within every limit" ? ` · <b>${esc(p.status_reason)}</b>` : ""}</div></div>
         <div class="right num">${right}</div>${controls}</div>`;
     }).join("")}</div></div>`).join("");
-  const empty = `<div class="panel"><div class="empty">${{ planned: "Nothing planned for the next session.", blocked: "No orders blocked by the risk gate.", filled: "No fills yet.", all: "No orders yet." }[ui.orderFilter]}</div></div>`;
+  const empty = `<div class="panel"><div class="empty">${{ planned: "Nothing planned for the next session.", blocked: "No orders blocked by the risk gate.", filled: "No fills yet.", all: "No orders yet." }[current]}</div></div>`;
   return `<div class="inline" style="justify-content:space-between">${seg}<span class="muted" style="font-size:12.5px">Blocked = stopped by the risk gate, the AI reviewer or you, with the reason.</span></div>
     ${ui.decisionMessage ? `<div class="alert warn">${esc(ui.decisionMessage)}</div>` : ""}${groups || empty}`;
 }
@@ -748,13 +718,18 @@ function viewResearch(snap) {
        <div class="big-note" style="margin-top:8px">Ranked by return over the last 12 months excluding the latest month, among the ${esc(s.universe_size || 500)} most traded stocks. This ranking has not beaten the index in testing (H14), so the account trades it on paper only.</div>`
     : `<div class="empty">No ranking in this run.</div>`, esc(day(s.signal_day)));
 
-  const hyps = hypothesesOf(snap);
+  const hyps = hypothesesOf(snap).slice().reverse();          // newest first
   const counts = {};
   hyps.forEach((h) => { counts[h.status] = (counts[h.status] || 0) + 1; });
-  const hypPanel = panel("Strategies tested", `<div class="inline" style="margin-bottom:8px">${Object.entries(counts).map(([k, v]) => `${verdictChip(k)}<span class="num muted">${v}</span>`).join(" ")}</div>
-    <div class="rows">${hyps.map((h) => `<div class="row"><div class="num muted" style="width:34px">${esc(h.id)}</div>
+  const filterOn = ui.hypFilter && counts[ui.hypFilter] ? ui.hypFilter : null;
+  const listed = hyps.filter((h) => !filterOn || h.status === filterOn);
+  const shownHyps = ui.hypAll || filterOn ? listed : listed.slice(0, 25);
+  const filterBtn = (key, label, n) => `<button type="button" class="hf" data-act="hyp-filter" data-key="${esc(key)}" aria-pressed="${(filterOn || "") === key}">${label}<span class="num">${n}</span></button>`;
+  const hypPanel = panel("Strategies tested", `<div class="hfs" role="group" aria-label="Show by verdict">${filterBtn("", "All", hyps.length)}${Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, v]) => filterBtn(k, verdictChip(k), v)).join("")}</div>
+    <div class="rows">${shownHyps.map((h) => `<div class="row"><div class="num muted" style="width:40px">${esc(h.id)}</div>
       <div class="grow"><div class="title">${esc(h.name)}</div><div class="detail">${esc(h.why)}</div></div><div class="right">${verdictChip(h.status)}</div></div>`).join("")}</div>
-    <div class="big-note" style="margin-top:8px">Each was written down before it was run, and none was changed after. None has beaten a NIFTY 500 index fund after costs and tax yet.</div>`,
+    ${shownHyps.length < listed.length ? `<button type="button" class="btn small" data-act="hyp-all" style="margin-top:10px">Show all ${listed.length}</button>` : ""}
+    <div class="big-note" style="margin-top:8px">Each was written down before it was run, and none was changed after. A backtest that passes is a candidate, not proof: it earns a forward paper test before any money.</div>`,
     `${hyps.length} total`);
 
   const st = latestStatus(snap);
@@ -826,20 +801,6 @@ function allocationPanel(snap) {
 }
 
 function viewSystem(snap) {
-  const runs = snap.runs || [];
-  const runChip = (r) => r.status !== "completed" ? chip(r.status === "queued" ? "Queued" : "Running", "warn")
-    : chip(r.conclusion === "success" ? "Succeeded" : r.conclusion || "done", r.conclusion === "success" ? "good" : "bad");
-  const runPanel = panel("Daily run", `<div class="stack">
-      <div class="big-note">Starts the daily paper run on GitHub, so it works with the Mac off. It takes 10 to 20 minutes. If the account already holds the latest session, the run checks and stops without changing anything.</div>
-      <div class="inline"><button class="btn primary" type="button" data-act="run" id="run-btn">Run daily job now</button>
-        ${ui.runMessage ? `<span class="muted" style="font-size:13px">${esc(ui.runMessage)}</span>` : ""}</div>
-      ${snap.runsError ? `<div class="alert warn">${esc(snap.runsError)} The Run button needs a token with <b>Actions: Read and write</b>.</div>` : ""}
-      <div class="rows">${runs.map((r) => `<div class="row"><div>${runChip(r)}</div>
-        <div class="grow"><div class="title">${esc(r.event === "workflow_dispatch" ? "Started from the app or GitHub" : r.event === "schedule" ? "Scheduled" : r.event)}</div>
-          <div class="detail">${esc(when(r.run_started_at || r.created_at))}${r.status === "completed" ? ` · ${Math.max(1, Math.round((new Date(r.updated_at) - new Date(r.run_started_at || r.created_at)) / 60000))} min` : ""}</div></div>
-        <div class="right"><a href="${esc(r.html_url)}" target="_blank" rel="noopener noreferrer">Log</a></div></div>`).join("") || `<div class="empty">No runs to show.</div>`}</div>
-    </div>`);
-
   const history = panel("Account history", `<div class="rows">${(snap.commits || []).map((c) => {
       const msg = c.commit?.message || "";
       const m = msg.match(/paper run (\S+) by (\S+)/);
@@ -848,7 +809,11 @@ function viewSystem(snap) {
     }).join("") || `<div class="empty">No history.</div>`}</div>
     <div class="big-note" style="margin-top:6px">Whichever machine runs first records the session; the others see it's done and stop.</div>`);
 
-  const machines = Object.values(snap.statuses || {}).filter((m) => m.runner)
+  // a machine that has not reported for two weeks (GitHub, since its Actions stopped) is folded away, not shown as live
+  const fresh = (m) => Date.now() - new Date(m.generated_at).getTime() < 14 * 86400e3;
+  const reports = Object.values(snap.statuses || {}).filter((m) => m.runner);
+  const stale = reports.filter((m) => !fresh(m));
+  const machines = reports.filter(fresh)
     .sort((a, b) => String(a.runner).localeCompare(String(b.runner))).map((m) => {
     const rec = m.project?.recorder, data = m.project?.data || [];
     return panel(`Machine: ${m.runner}`, `<div class="big-note">Last report ${esc(when(m.generated_at))}</div>
@@ -858,6 +823,7 @@ function viewSystem(snap) {
         ${data.map((d) => `<tr><td class="text">${esc(d.name)}</td><td class="num">${esc(inr0.format(d.count))} ${esc(d.unit)}</td><td class="num">${esc(d.last ? dayShort(d.last) : "–")}</td></tr>`).join("")}
       </tbody></table></div>`);
   }).join("") || panel("Machines", `<div class="empty">Each machine adds a report after its next daily run.</div>`);
+  const staleNote = stale.length ? `<div class="big-note" style="margin:0 2px">Not shown: ${stale.map((m) => `${esc(m.runner)} (last report ${esc(when(m.generated_at))})`).join(", ")}.</div>` : "";
 
   const token = saved.get(KEYS.token) || "";
   const settings = panel("Settings", `<div class="rows">
@@ -866,7 +832,7 @@ function viewSystem(snap) {
         <div class="right inline"><button class="btn" type="button" data-act="change-token">Change</button><button class="btn" type="button" data-act="signout">Sign out</button></div></div>
       <div class="row"><div class="grow"><div class="title">App</div><div class="detail">${APP_VERSION} · paper money only, with no way to place real orders</div></div></div>
     </div>`);
-  return `${devicesPanel(snap)}<div class="grid">${runPanel}${history}</div><div class="grid">${machines}</div>${settings}`;
+  return `${devicesPanel(snap)}<div class="grid">${machines}</div>${staleNote}${history}${settings}`;
 }
 
 /* The ML account (H55) as the machines report it: newest report wins for dates; capability per machine. */
@@ -904,9 +870,9 @@ function devicesPanel(snap) {
       ${name ? `<div class="detail">${seen(name)}</div>` : ""}</div><div class="right">${name ? mlCap(name) : ""}</div></div>`;
   return panel("Who does what", `<div class="rows">
       ${row("Galaxy S24 (your phone)", "Reads this Desk and gets every ntfy alert. Approve the FYERS login from here each morning before 09:15.", null)}
-      ${row("OnePlus Nord 2", "Records quotes 09:15-15:30 (keep it charging, on Wi-Fi, Termux open). Runs the daily job at 21:00 and the ML account when the Mac did not. Optional AI model after 15:45.", "phone")}
-      ${row("Mac", "Runs the daily job at 19:30 and the ML account first; trains the ML model on rebalance evenings; backs up the evidence.", "mac")}
-      ${row("GitHub", "Backup runs at 20:15, 22:00 and 07:00; sends the ML reminders and checks the Nord 2's recorder during the session.", "github")}
+      ${row("OnePlus Nord 2", "Records quotes 09:15-15:30 (keep it charging, on Wi-Fi, left alone; it repairs its own Wi-Fi). Runs the daily job at 21:00 and the ML account when the Mac did not; sends the ML rebalance reminders. AI model after 15:45.", "phone")}
+      ${row("Mac", "Runs the daily job at 19:30 and the ML account first; checks the Nord 2's recorder at 09:20, 10:00, 12:00 and 14:00 and records in its place until it is back; backs up the evidence.", "mac")}
+      ${row("GitHub", "Holds the shared data and this app. Its scheduled jobs are off since 22 Dec (free minutes used up); the Nord 2 and the Mac do them.", null)}
     </div>
     ${ml ? `<div class="section-h">ML account (H55)</div><div class="rows">
       <div class="row"><div class="grow"><div class="title">Next rebalance</div><div class="detail">Every 21 sessions; reminders the evening before, at 09:00 and at 18:30</div></div><div class="right num">${esc(ml.next ? day(ml.next) : "–")}</div></div>
@@ -1413,21 +1379,6 @@ async function handFyersLogin() {
   render();
 }
 
-async function startRun() {
-  const btn = $("run-btn");
-  if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
-  try {
-    await new GitHub(saved.get(KEYS.repo) || DEFAULT_REPO, saved.get(KEYS.token)).dispatch();
-    ui.runMessage = "Started. It appears in the list within a minute; refresh to follow it.";
-    setTimeout(refresh, 6000);
-  } catch (err) {
-    ui.runMessage = err instanceof GitHubError && err.status === 403
-      ? "The token can't start runs. On GitHub, edit the token and set Actions to Read and write."
-      : explain(err, "Starting the run");
-  }
-  render();
-}
-
 document.addEventListener("click", (e) => {
   const t = e.target.closest("[data-act]");
   if (!t) return;
@@ -1444,7 +1395,8 @@ document.addEventListener("click", (e) => {
   if (act === "tab") { ui.tab = key; ui.stock = null; ui.decisionMessage = null; saved.set(KEYS.tab, key); render(); window.scrollTo(0, 0); }
   else if (act === "sort") { ui.sort = { key, dir: ui.sort.key === key ? -ui.sort.dir : (key === "symbol" ? 1 : -1) }; render(); }
   else if (act === "filter") { ui.orderFilter = key; render(); }
-  else if (act === "run") startRun();
+  else if (act === "hyp-filter") { ui.hypFilter = key || null; ui.hypAll = false; render(); }
+  else if (act === "hyp-all") { ui.hypAll = true; render(); }
   else if (act === "change-token" || act === "signout") {
     saved.del(KEYS.token); saved.del(KEYS.snapshot);
     ui.snap = null; ui.error = null; render();
@@ -1458,6 +1410,11 @@ document.addEventListener("keydown", (e) => {
   else if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".hold[data-act=stock]")) { e.preventDefault(); openStock(e.target.dataset.key); }
 });
 $("refresh").addEventListener("click", refresh);
+// while the app is open, keep the data fresh: an old copy made a running recorder look silent (2026-12-24)
+setInterval(() => {
+  if (document.visibilityState === "visible" && saved.get(KEYS.token) && !ui.loading
+      && (!ui.snap || Date.now() - ui.snap.loadedAt > STALE_AFTER_MS)) refresh();
+}, 60 * 1000);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && (!ui.snap || Date.now() - ui.snap.loadedAt > STALE_AFTER_MS)) refresh();
 });

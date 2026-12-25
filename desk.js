@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v18";   // v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v19";   // v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -66,6 +66,14 @@ function expectedSession() {
   while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() - 1);
   const p = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/* The session the account should hold: the last weekday, unless a machine ran on or after it and found no prices
+   for it, which is a market holiday (on 25 Dec 2026 the weekday guess raised "no run recorded" for a holiday). */
+function expectedFor(snap) {
+  const guess = expectedSession(), st = latestStatus(snap), newest = st ? dataDay(st) : "";
+  if (newest && newest < guess && String(st.generated_at || "").slice(0, 10) >= guess) return newest;
+  return guess;
 }
 
 /* 09:15 IST on the first weekday after the signal day: the fill session's open. A market holiday
@@ -421,15 +429,14 @@ function viewDesk(snap) {
   const factorLine = Object.entries(factors).filter(([, c]) => c).map(([name, c]) =>
     `${esc(name.replace("NIFTY200 ", "").replace("NIFTY ", ""))} <span class="${tone(N(c.index_return))}">${pct(N(c.index_return))}</span>`).join(" · ");
   const afterTax = card?.after_tax;
-  const afterTaxLine = afterTax && afterTax.index_return !== "None"
-    ? `<br>After tax if sold: <span class="${tone(N(afterTax.strategy_return))}">${pct(N(afterTax.strategy_return))}</span> · NIFTY 500 <span class="${tone(N(afterTax.index_return))}">${pct(N(afterTax.index_return))}</span>`
-    : "";
+  const hasAfterTax = afterTax && afterTax.index_return !== "None";
+  const atRet = hasAfterTax ? N(afterTax.strategy_return) : null, atIndex = hasAfterTax ? N(afterTax.index_return) : null;
 
   const alerts = [];
   if (s.halted) alerts.push(`<div class="alert bad"><b>Trading halted.</b> ${esc(s.halt_reason || "The risk gate stopped new trades.")}</div>`);
-  const expected = expectedSession();
+  const expected = expectedFor(snap);
   if (s.signal_day && s.signal_day < expected)
-    alerts.push(`<div class="alert warn"><div><b>No run recorded for ${esc(day(expected))} yet</b> (unless it was a market holiday). The Mac runs at 19:30 and GitHub at 20:15, 22:00 and 07:00. You can start one from System.</div></div>`);
+    alerts.push(`<div class="alert warn"><div><b>No run recorded for ${esc(day(expected))} yet</b> (unless it was a market holiday). The Mac runs at 19:30 and the Nord 2 at 21:00; keep one of them on.</div></div>`);
   const live = liveRecorder(snap.heartbeats, new Date(snap.loadedAt));   // as of the download, not now
   if (live?.alert)
     alerts.push(`<div class="alert bad"><div><b>Quote recorder: ${esc(live.text)}.</b> Open Termux on the phone and check <code>tail -3 ~/aife-recorder.log</code>; the watchdog restarts a stopped recorder within 5 minutes, and a missing FYERS login is approved from the morning notification.</div></div>`);
@@ -442,7 +449,10 @@ function viewDesk(snap) {
 
   const kpis = `<div class="kpis">
     ${kpi("Account value", rs(equity), dayChange !== null ? `<span class="${tone(dayChange)}">${rsSigned(dayChange)} (${pct(dayChange / prev)}) last session</span>` : "first session", "hero")}
-    ${kpi("Since start", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") + afterTaxLine + (factorLine ? `<br>Factor indices: ${factorLine}` : "") : `from ${rs(N(s.initial_capital))}`)}
+    ${kpi("Since start, before tax", `<span class="${tone(since)}">${pct(since)}</span>`, indexRet !== null ? `NIFTY 500 <span class="${tone(indexRet)}">${pct(indexRet)}</span>` + (equalRet !== null ? ` · Equal wt <span class="${tone(equalRet)}">${pct(equalRet)}</span>` : "") + (factorLine ? `<br>Factor indices: ${factorLine}` : "") : `from ${rs(N(s.initial_capital))}`)}
+    ${kpi("After tax, if sold today", hasAfterTax ? `<span class="${tone(atRet)}">${pct(atRet)}</span>` : "–",
+      hasAfterTax ? `NIFTY 500 after tax <span class="${tone(atIndex)}">${pct(atIndex)}</span> · lead <span class="${tone(atRet - atIndex)}">${pct(atRet - atIndex)}</span><br>tax ${rs(N(afterTax.tax))} and sale costs ${rs(N(afterTax.sale_costs))} included`
+        : "appears when every holding has a close for the latest session")}
     ${kpi("Drawdown", pct(-N(s.drawdown)), `peak ${rs(N(s.peak_equity))}`, "", N(s.drawdown) > 0 ? "down" : "")}
     ${kpi("Cash", rs(cash), `${pctPlain(cash / equity)} of the account`)}
     ${kpi("Holdings", String((s.positions || []).length), `costs paid ${rs(N(s.total_costs))}`)}
@@ -549,7 +559,7 @@ const tile = (state, label, value, sub) =>
 
 /* One line a trader reads first: is today's data in, did the recorder run, how far along, anything to decide? */
 function healthStrip(snap, waiting) {
-  const s = snap.summary, st = latestStatus(snap), expected = expectedSession();
+  const s = snap.summary, st = latestStatus(snap), expected = expectedFor(snap);
   const fresh = s.signal_day && s.signal_day >= expected;
   const data = tile(fresh ? "good" : "warn", "Account data", esc(dayShort(s.signal_day)),
     fresh ? `up to date${st ? ` · ${esc(st.runner)}` : ""}` : `waiting for ${esc(dayShort(expected))}`);
@@ -1117,11 +1127,14 @@ function accounts(snap) {
       ret: N(s.return_since_start), drawdown: N(s.drawdown), worst: t ? N(t.worst_fall) : null,
       excess: v ? N(v.excess_return) : null, indexRet: v ? N(v.index_return) : null,
       sessions: v?.sessions ?? curve.length, halted: !!s.halted, halt_reason: s.halt_reason || "",
+      afterTax: t?.after_tax ? { ret: N(t.after_tax.strategy_return), index: N(t.after_tax.index_return),
+                                 tax: N(t.after_tax.tax) } : null,
       holdings: (s.positions || []).length, cash: N(s.cash), curve, positions: s.positions || [],
       sectors: s.sector_exposure || {}, limits: s.risk_limits || null, signal_day: s.signal_day };
   };
   const card = st.scorecard;
   const main = one("main", "Main: momentum 12-1", snap.summary, card ? { worst_fall: -N(card.strategy_max_drawdown),
+    after_tax: card.after_tax && card.after_tax.index_return !== "None" ? card.after_tax : null,
     versus: { "NIFTY 500": { excess_return: card.excess_return, index_return: card.index_return, sessions: card.sessions } } } : null);
   const others = Object.entries(snap.forward || {}).map(([k, s]) => one(k, tests[k]?.label || k.toUpperCase(), s, tests[k]));
   return [main, ...others].filter(Boolean);
@@ -1186,6 +1199,7 @@ function strategyStrip(snap) {
       <div class="strip-head"><span class="strip-name">${esc(a.key === "main" ? "Main" : a.key.toUpperCase())}</span>${a.halted ? chip("Halted", "bad") : ""}</div>
       ${sparkline(a.curve, { width: 120, height: 32 })}
       <div class="strip-foot num"><span class="${tone(a.ret)}">${pct(a.ret, 1)}</span><span class="muted">vs index <span class="${tone(a.excess)}">${pct(a.excess, 1)}</span></span></div>
+      ${a.afterTax ? `<div class="strip-tax num">after tax <span class="${tone(a.afterTax.ret)}">${pct(a.afterTax.ret, 1)}</span></div>` : ""}
     </button>`).join("")}</div>`, `${list.length} paper accounts`);
 }
 
@@ -1213,6 +1227,9 @@ function viewStrategies(snap) {
           <div><div class="label">vs NIFTY 500</div><div class="num big ${tone(a.excess)}">${pct(a.excess)}</div></div>
           <div><div class="label">Worst fall</div><div class="num big">${a.worst !== null ? pctPlain(Math.abs(a.worst)) : "–"}</div></div>
         </div>
+        <div class="scard-tax">${a.afterTax
+          ? `<span class="label">After tax, if sold today</span><span class="num ${tone(a.afterTax.ret)}">${pct(a.afterTax.ret)}</span><span class="muted">NIFTY 500 after tax <span class="num ${tone(a.afterTax.index)}">${pct(a.afterTax.index)}</span> · lead <span class="num ${tone(a.afterTax.ret - a.afterTax.index)}">${pct(a.afterTax.ret - a.afterTax.index)}</span> · tax <span class="num">${rs(a.afterTax.tax)}</span></span>`
+          : `<span class="muted">After-tax reading appears after the next evening run.</span>`}</div>
         ${sparkline(a.curve, { width: 300, height: 56 })}
       </div>
       <div class="scard-meta">${reading}<span class="muted">${a.holdings} holdings · cash ${pctPlain(a.cash / a.equity, 0)} ${a.limits ? ` · ${lim.drawdown_halt ? `halts at a ${pctPlain(N(lim.drawdown_halt), 0)} fall` : "no drawdown halt"}` : ""}</span></div>

@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v21";   // v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v22";   // v22: a sector over its cap says what happens (no new buys, no forced sale); v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -1188,7 +1188,8 @@ function allocationPanel(s) {
   const over = known.filter(([, v]) => cap && v > cap);
   return panel("Allocation by sector", `<div class="alloc">${known.map((e) => row(e, cap && e[1] > cap ? "over" : "")).join("")}
       ${unknown ? row(["Sector not known", unknown[1]], "unknown") : ""}${isNum(cash) ? row(["Cash", cash], "cash") : ""}</div>
-    <div class="big-note" style="margin-top:8px">${cap ? `The line is the sector cap, ${pctPlain(cap, 0)} of the account; it applies to new buys. ` : ""}${unknown ? `${pctPlain(unknown[1], 0)} is in stocks whose sector the engine does not know, so the cap could not judge them.` : ""}${over.length ? ` Over the cap: ${esc(over.map(([k]) => k).join(", "))}.` : ""}</div>`,
+    <div class="big-note" style="margin-top:8px">${cap ? `The line is the sector cap, ${pctPlain(cap, 0)} of the account; it applies to new buys. ` : ""}${unknown ? `${pctPlain(unknown[1], 0)} is in stocks whose sector the engine does not know, so the cap could not judge them.` : ""}</div>
+    ${over.length ? `<div class="alert warn" style="margin-top:8px"><div><b>Over the cap: ${esc(over.map(([k, v]) => `${k} ${pctPlain(v)}`).join(", "))}.</b> Most likely stocks bought before their sector was known, or grown since. No new buys go into it until it is back under ${pctPlain(cap, 0)}; nothing is sold to force it down (decided 26 Dec 2026).</div></div>` : ""}`,
     `${known.length} sectors`);
 }
 
@@ -1272,7 +1273,7 @@ function viewRisk(snap) {
       ${lim.drawdown_halt ? meter("Fall from peak", a.drawdown || 0, N(lim.drawdown_halt), (v) => pctPlain(v), "New buys stop at the limit until you resume.") : `<div class="detail">No drawdown halt on this account (a forward test runs through its falls).</div>`}
       ${meter("Positions", a.holdings, N(lim.max_positions), (v) => String(Math.round(v)), "", true)}
       ${meter("Largest holding", Math.max(0, ...weights), N(lim.max_weight), (v) => pctPlain(v), "The cap applies when buying; a winner can grow past it.")}
-      ${meter("Largest sector", Math.max(0, ...sectors), N(lim.max_sector_weight), (v) => pctPlain(v), unknown ? `${pctPlain(unknown, 0)} of the account is in stocks with no known sector, outside this check.` : "")}
+      ${meter("Largest sector", Math.max(0, ...sectors), N(lim.max_sector_weight), (v) => pctPlain(v), [Math.max(0, ...sectors) > N(lim.max_sector_weight) ? "Over the cap: no new buys in that sector until it is back under; nothing is sold to force it." : "", unknown ? `${pctPlain(unknown, 0)} of the account is in stocks with no known sector, outside this check.` : ""].filter(Boolean).join(" "))}
       </div>`;
   }).join("");
   const r = st.risk;

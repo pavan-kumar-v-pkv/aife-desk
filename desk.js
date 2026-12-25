@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v19";   // v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v21";   // v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -508,8 +508,9 @@ function viewDesk(snap) {
     </div>`);
 
   const pnl = panel("Daily change", dailyPnlChart(curve), "last 30 sessions");
-  return `${mlBanner(snap)}${healthStrip(snap, waiting)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
+  return `${mlBanner(snap)}${realStrip(snap)}${healthStrip(snap, waiting)}${alerts.length ? `<div class="stack">${alerts.join("")}</div>` : ""}${kpis}
     <div class="grid">${chart}${pnl}</div>${strategyStrip(snap)}<div class="grid">${orders}${allocationPanel(s)}</div>
+    <div class="grid">${weekPanel(snap)}${eventsPanel(snap)}</div>
     ${marketStrip(snap)}${whyMarketMoved(snap)}${newsPanel(snap)}<div class="grid">${roadToLive(snap)}${market}${journalSummary(snap)}</div>`;
 }
 
@@ -679,7 +680,7 @@ function viewBook(snap) {
       <div class="row"><div class="grow"><div class="title">Unrealised P&L</div></div><div class="right num ${tone(tot.gain)}">${rsSigned(tot.gain)}</div></div>
     </div>`);
   const elsewhere = `<div class="big-note" style="margin:0 2px">Allocation by sector is on Overview; limits, a bad day and past crashes are on Risk.</div>`;
-  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}<div class="grid">${conc}</div>${elsewhere}`;
+  return `${panel("Holdings", holdings + exitNote, `prices as of ${esc(day(s.signal_day))} close`)}${taxPanel(snap)}<div class="grid">${conc}</div>${elsewhere}`;
 }
 
 function viewOrders(snap) {
@@ -710,7 +711,7 @@ function viewOrders(snap) {
     }).join("")}</div></div>`).join("");
   const empty = `<div class="panel"><div class="empty">${{ planned: "Nothing planned for the next session.", blocked: "No orders blocked by the risk gate.", filled: "No fills yet.", all: "No orders yet." }[current]}</div></div>`;
   return `<div class="inline" style="justify-content:space-between">${seg}<span class="muted" style="font-size:12.5px">Blocked = stopped by the risk gate, the AI reviewer or you, with the reason.</span></div>
-    ${ui.decisionMessage ? `<div class="alert warn">${esc(ui.decisionMessage)}</div>` : ""}${groups || empty}`;
+    ${ui.decisionMessage ? `<div class="alert warn">${esc(ui.decisionMessage)}</div>` : ""}${realPanel(snap)}${groups || empty}`;
 }
 
 function viewResearch(snap) {
@@ -1288,9 +1289,152 @@ function viewRisk(snap) {
     <div class="row"><div class="grow"><div class="title">Live readiness</div><div class="detail">${ready ? `${ready.checks.filter((c) => c.passed).length} of ${ready.checks.length} checks pass` : "–"}</div></div><div class="right">${ready ? chip(ready.verdict === "LIVE_BLOCKED" ? "Blocked" : ready.verdict, ready.verdict === "LIVE_BLOCKED" ? "warn" : "good") : ""}</div></div>
     <div class="row"><div class="grow"><div class="title">Surveillance lists</div><div class="detail">Stocks on NSE's ASM/GSM lists are never bought; a holding moved to GSM is sold.</div></div><div class="right num">${Object.entries(snap.summary.surveillance?.counts || {}).map(([k, v]) => `${esc(k.replace("_", " "))} ${esc(v)}`).join("<br>") || "–"}</div></div>
   </div>`;
-  return `<div class="grid">${panel("Limits in use", usage || `<div class="empty">No account data yet.</div>`, "per account")}
+  return `${combinedPanel(snap)}<div class="grid">${panel("Limits in use", usage || `<div class="empty">No account data yet.</div>`, "per account")}
       <div>${panel("Safety controls", safety)}${r ? panel("If the market moves against you", `<div class="rows">${varRows}${stress}</div>
         <div class="big-note" style="margin-top:8px">From the main account's holdings on ${esc(day(r.as_of))} over the last ${esc(r.sessions)} sessions. Past falls, not forecasts.</div>`) : ""}</div></div>`;
+}
+
+/* ---------- desk-app-v20: tax, coming up, all accounts together, the week ---------- */
+
+function taxPanel(snap) {
+  const t = (latestStatus(snap) || {}).tax;
+  if (!t || t.error) return panel("Tax", `<div class="empty">${t?.error ? esc(t.error) : "Appears after the next evening run."}</div>`);
+  const soon = t.holdings.filter((h) => h.term === "SHORT" && h.days_to_long_term <= 60 && N(h.gain) > 0);
+  const rows = t.holdings.map((h) => `<tr><td class="text">${symBtn(h.symbol)}</td>
+      <td class="text">${h.term === "LONG" ? chip("Long term", "good") : `${chip("Short term", "plain")} <span class="muted">${h.days_to_long_term} days</span>`}</td>
+      <td class="num ${tone(N(h.gain))}">${rsSigned(N(h.gain))}</td><td class="num">${rs(N(h.tax_if_sold_today))}</td>
+      <td class="num">${N(h.saving_if_held_to_long_term) > 0 ? rs(N(h.saving_if_held_to_long_term)) : "–"}</td></tr>`).join("");
+  return panel(`Tax, ${t.financial_year}`, `<div class="tax-sum">
+      <div><div class="label">Short-term gains</div><div class="num big ${tone(N(t.short_term_gain))}">${rsSigned(N(t.short_term_gain))}</div></div>
+      <div><div class="label">Long-term gains</div><div class="num big ${tone(N(t.long_term_gain))}">${rsSigned(N(t.long_term_gain))}</div></div>
+      <div><div class="label">Tax on them, as filed</div><div class="num big">${rs(N(t.estimated_tax))}</div></div>
+      <div><div class="label">Losses carried in</div><div class="num big">${rs(N(t.losses_carried_in))}</div></div></div>
+    ${soon.length ? `<div class="alert info" style="margin-top:10px"><b>Turning long term within 60 days:</b> ${soon.map((h) => `${esc(h.symbol)} (${esc(dayShort(h.long_term_from))}, saves ${rs(N(h.saving_if_held_to_long_term))} if held)`).join(", ")}.</div>` : ""}
+    <details class="tax-more"><summary>Each holding: tax if sold today</summary>
+      <div class="tablewrap"><table><thead><tr><th class="text">Stock</th><th class="text">Held</th><th>Gain</th><th>Tax if sold today</th><th>Saved by waiting</th></tr></thead><tbody>${rows}</tbody></table></div>
+    </details>
+    <div class="big-note" style="margin-top:8px">${t.sales} sale${t.sales === 1 ? "" : "s"} this year. Short term ${pctPlain(N(t.rates.short), 1)}, long term ${pctPlain(N(t.rates.long), 1)} above ${rs(N(t.exemption))} a year, plus ${pctPlain(N(t.rates.cess), 0)} cess; STT is not deductible. Per holding the tax is before set-off and the exemption, so it is an upper figure. Paper account, not tax advice.</div>`);
+}
+
+function eventsPanel(snap) {
+  const ev = (latestStatus(snap) || {}).events;
+  if (!Array.isArray(ev)) return "";
+  const names = (accts) => accts.map((a) => (a === "main" ? "Main" : a.toUpperCase())).join(", ");
+  return panel("Coming up for your holdings", ev.length ? `<div class="rows">${ev.slice(0, 8).map((e) => `<div class="row">
+      <div class="when num">${esc(dayShort(e.day))}</div><div class="grow"><div class="title">${symBtn(e.symbol)} <span class="muted">${esc(e.purpose)}</span></div>
+      <div class="detail">${esc(e.company)} · held by ${esc(names(e.accounts))}</div></div></div>`).join("")}</div>
+      ${ev.length > 8 ? `<div class="big-note">and ${ev.length - 8} more.</div>` : ""}`
+    : `<div class="empty">No board meeting scheduled in the next 45 days for any holding.</div>`, "next 45 days");
+}
+
+function combinedPanel(snap) {
+  const c = (latestStatus(snap) || {}).combined;
+  if (!c || c.error) return "";
+  const stockRows = c.stocks.map((x) => `<div class="alloc-row"><div class="alloc-name">${esc(x.symbol)}</div>
+      <div class="alloc-bar${x.accounts.length >= 3 ? " shared" : ""}"><span style="width:${Math.min(100, N(x.share) * 100 / Math.max(N(c.stocks[0].share), 0.0001))}%"></span></div>
+      <div class="alloc-val num">${pctPlain(N(x.share))} <span class="muted">×${x.accounts.length}</span></div></div>`).join("");
+  const sectorRows = c.sectors.slice(0, 6).map((x) => `<div class="alloc-row"><div class="alloc-name">${esc(x.sector === "unknown" ? "Sector not known" : x.sector)}</div>
+      <div class="alloc-bar${x.sector === "unknown" ? " unknown" : ""}"><span style="width:${Math.min(100, N(x.share) * 100 / Math.max(N(c.sectors[0].share), 0.0001))}%"></span></div>
+      <div class="alloc-val num">${pctPlain(N(x.share))}</div></div>`).join("");
+  return panel("All accounts together", `<div class="grid">
+      <div><div class="section-h">Largest stocks <span class="aside">×accounts</span></div><div class="alloc">${stockRows}</div></div>
+      <div><div class="section-h">Sectors</div><div class="alloc">${sectorRows}</div></div></div>
+    <div class="big-note" style="margin-top:8px">${esc(c.accounts)} paper accounts, ${rs(N(c.total))} together. ${c.shared} stocks are held by three or more accounts: if several strategies ever run real money, their positions add up, and one limit across them will be needed.</div>`);
+}
+
+function weekRows(w) {
+  const label = (n) => (n === "main" ? "Main" : n.toUpperCase());
+  return w.accounts.map((a) => {
+    const r = N(a.return), i = N(a.index_return);
+    return `<tr><td class="text">${esc(label(a.name))}</td><td class="num ${tone(r)}">${pct(r)}</td>
+      <td class="num ${tone(i === null ? null : r - i)}">${i === null ? "–" : pct(r - i)}</td>
+      <td class="num">${esc(a.buys)} / ${esc(a.sells)}</td><td class="num">${rs(N(a.costs))}</td>
+      <td class="num ${tone(N(a.realised))}">${N(a.realised) ? rsSigned(N(a.realised)) : "–"}</td></tr>`;
+  }).join("");
+}
+const WEEK_HEAD = `<thead><tr><th class="text">Account</th><th>Week</th><th>vs NIFTY 500</th><th>Buys / sells</th><th>Costs</th><th>Realised</th></tr></thead>`;
+
+function weekPanel(snap) {
+  const w = (latestStatus(snap) || {}).weekly;
+  if (!w || w.error) return "";
+  return panel(`This week, ${dayShort(w.from)} to ${dayShort(w.to)}`, `<div class="tablewrap"><table>${WEEK_HEAD}<tbody>${weekRows(w)}</tbody></table></div>
+    <div class="inline" style="justify-content:space-between;margin-top:8px"><span class="big-note">Before tax; the last ${esc(w.sessions)} sessions.</span>
+      <button type="button" class="btn small" data-act="report">Weekly report</button></div>`);
+}
+
+/* ---------- desk-app-v21: the hand-traded FYERS account (scripts/real_account.py) ---------- */
+
+function realOf(snap) {
+  const r = (latestStatus(snap) || {}).real;
+  return r && !r.error ? r : null;
+}
+
+function realOrderRow(o) {
+  return `<div class="row wrap"><div>${chip(o.side, o.side === "BUY" ? "good" : "bad")}</div>
+    <div class="grow"><div class="title">${symBtn(o.symbol)}</div><div class="detail">${esc(o.reason)}</div></div>
+    <div class="right num">${esc(o.quantity)} × limit ${rs2(N(o.limit))}<div class="detail">about ${rs(N(o.quantity) * N(o.limit))} · close ${rs2(N(o.last_close))}</div></div></div>`;
+}
+
+/* On Overview, only when there is something to place. */
+function realStrip(snap) {
+  const r = realOf(snap), orders = r?.plan?.orders || [];
+  if (!orders.length) return "";
+  return `<div class="alert info real-strip"><div><b>Place in FYERS next session:</b> ${orders.map((o) => `${esc(o.side)} ${esc(o.quantity)} ${esc(o.symbol)} at ${rs2(N(o.limit))}`).join(", ")}.</div>
+    <button type="button" class="btn small" data-act="tab" data-key="orders">Details</button></div>`;
+}
+
+function realPanel(snap) {
+  const r = realOf(snap);
+  if (!r) return "";
+  const plan = r.plan, book = r.book, sync = r.sync;
+  const orders = plan?.orders || [], skipped = plan?.skipped || [];
+  const toPlace = plan ? `<div class="section-h">To place after the ${esc(dayShort(plan.for_session_after))} signal <span class="aside">limit orders, delivery (CNC)</span></div>
+    ${orders.length ? `<div class="rows">${orders.map(realOrderRow).join("")}</div>`
+      : `<div class="empty">Nothing to place next session.</div>`}
+    ${skipped.length ? `<details class="tax-more"><summary>${skipped.length} strategy buy${skipped.length === 1 ? "" : "s"} not followed</summary><div class="rows">
+      ${skipped.map((x) => `<div class="row"><div class="grow"><div class="title">${symBtn(x.symbol)}</div><div class="detail">${esc(x.why)}</div></div></div>`).join("")}</div></details>` : ""}` : "";
+  const notes = sync?.notes || [];
+  const holdings = book?.holdings || [];
+  const books = book ? `<div class="section-h" style="margin-top:14px">Books, matched to FYERS <span class="aside">${book.last_sync ? `synced ${esc(new Date(book.last_sync).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}` : "not synced yet"}</span></div>
+    ${notes.length ? `<div class="alert warn"><b>FYERS and the books differ:</b> ${notes.map(esc).join("; ")}. Nothing was adopted; check the FYERS app.</div>` : ""}
+    <div class="tax-sum">
+      <div><div class="label">Cash</div><div class="num big">${rs2(N(book.cash))}</div></div>
+      <div><div class="label">Holdings, at cost</div><div class="num big">${rs2(holdings.reduce((a, h) => a + N(h.cost), 0))}</div></div>
+      <div><div class="label">Charges paid</div><div class="num big">${rs2(N(book.charges))}</div></div>
+      <div><div class="label">Realised</div><div class="num big ${tone(N(book.realised))}">${N(book.realised) ? rsSigned(N(book.realised)) : "–"}</div></div></div>
+    ${holdings.length ? `<div class="tablewrap" style="margin-top:8px"><table><thead><tr><th class="text">Stock</th><th>Qty</th><th>Cost</th><th class="text">Since</th></tr></thead><tbody>
+      ${holdings.map((h) => `<tr><td class="text">${symBtn(h.symbol)}</td><td class="num">${esc(h.quantity)}</td><td class="num">${rs2(N(h.cost))}</td><td class="text">${esc(dayShort(h.since))}</td></tr>`).join("")}</tbody></table></div>` : ""}` : "";
+  return panel("Your FYERS account", `${toPlace}${books}
+    <div class="big-note" style="margin-top:10px">Execution test with ${rs(N(plan?.capital ?? book?.capital))}: it checks placing orders, real fills, charges and the books. It holds 1 to 4 stocks, not the strategy's 20, so its returns say nothing about the strategy. The engine never sends an order; you place them in the FYERS app. Charges are by rule until contract notes are read.</div>`, "execution test");
+}
+
+/* A printable page for the week (print it, or Save as PDF from the browser's print dialog). */
+function reportSheet(snap) {
+  const st = latestStatus(snap) || {}, w = st.weekly, s = snap.summary, card = st.scorecard;
+  if (!w || w.error) return "";
+  const at = card?.after_tax && card.after_tax.index_return !== "None" ? card.after_tax : null;
+  const fills = proposals(snap).filter((p) => p.status === "FILLED" && p.fill_day > w.from && p.fill_day <= w.to);
+  const t = st.tax;
+  return `<div class="sheet-backdrop report-backdrop" data-act="close-report"><div class="sheet report" role="dialog" aria-modal="true" aria-label="Weekly report">
+    <div class="sheet-head"><div><div class="sheet-title">Weekly report, ${esc(day(w.from))} to ${esc(day(w.to))}</div>
+      <div class="detail muted">AIFE paper accounts · paper money, no real orders · generated ${esc(new Date().toLocaleString("en-IN"))}</div></div>
+      <div class="inline no-print"><button type="button" class="btn small primary" data-act="print">Print or save as PDF</button>
+      <button type="button" class="btn small" data-act="close-report" aria-label="Close">✕</button></div></div>
+    <h3>Main account</h3>
+    <div class="tax-sum">
+      <div><div class="label">Value</div><div class="num big">${rs(N(s.equity))}</div></div>
+      <div><div class="label">Since start, before tax</div><div class="num big ${tone(N(s.return_since_start))}">${pct(N(s.return_since_start))}</div></div>
+      <div><div class="label">After tax, if sold</div><div class="num big ${tone(at ? N(at.strategy_return) : null)}">${at ? pct(N(at.strategy_return)) : "–"}</div></div>
+      <div><div class="label">NIFTY 500 after tax</div><div class="num big ${tone(at ? N(at.index_return) : null)}">${at ? pct(N(at.index_return)) : "–"}</div></div></div>
+    <h3>Every account this week</h3><table>${WEEK_HEAD}<tbody>${weekRows(w)}</tbody></table>
+    <h3>Trades this week (main account)</h3>
+    ${fills.length ? `<table><thead><tr><th class="text">Day</th><th class="text">Side</th><th class="text">Stock</th><th>Qty</th><th>Price</th><th>Costs</th></tr></thead><tbody>
+      ${fills.map((p) => `<tr><td class="text">${esc(dayShort(p.fill_day))}</td><td class="text">${esc(p.side)}</td><td class="text">${esc(p.symbol)}</td>
+        <td class="num">${esc(p.quantity)}</td><td class="num">${rs2(N(p.fill_price))}</td><td class="num">${rs2(N(p.fill_costs))}</td></tr>`).join("")}</tbody></table>`
+      : `<p class="muted">No trades.</p>`}
+    ${t && !t.error ? `<h3>Tax, ${esc(t.financial_year)}</h3><p>Short-term gains ${esc(rsSigned(N(t.short_term_gain)))}, long-term ${esc(rsSigned(N(t.long_term_gain)))}, tax on them as filed ${esc(rs(N(t.estimated_tax)))}.</p>` : ""}
+    <p class="big-note">Returns before tax unless marked. A strategy is judged only after 250 sessions; a week is noise.</p>
+  </div></div>`;
 }
 
 const ICONS = {
@@ -1326,8 +1470,8 @@ function render() {
   $("banner").innerHTML = fyersBanner() + (ui.error ? `<div class="alert ${snap ? "warn" : "bad"}">${esc(ui.error)}${snap ? ` Showing data from ${esc(new Date(snap.loadedAt).toLocaleString("en-IN"))}.` : ""}</div>` : "");
   $("view").innerHTML = snap ? VIEWS[ui.tab](snap) : `<div class="panel"><div class="empty">${ui.loading ? "Loading the account from GitHub…" : "Nothing loaded yet."}</div></div>`;
   const hadSheet = !!$("sheet").innerHTML;
-  $("sheet").innerHTML = snap && ui.stock ? stockSheet(snap, ui.stock) : "";
-  document.body.classList.toggle("sheet-open", !!(snap && ui.stock));
+  $("sheet").innerHTML = snap && ui.stock ? stockSheet(snap, ui.stock) : snap && ui.report ? reportSheet(snap) : "";
+  document.body.classList.toggle("sheet-open", !!(snap && (ui.stock || ui.report)));
   if (!hadSheet && ui.stock) $("sheet").querySelector(".sheet [data-act=close-stock]")?.focus();
 }
 function openStock(symbol) { ui.stock = symbol; ui.confirm = null; ui.decisionMessage = null; render(); }
@@ -1402,6 +1546,9 @@ document.addEventListener("click", (e) => {
   const act = t.dataset.act, key = t.dataset.key;
   if (act === "close-stock") { if (e.target === t || t.tagName === "BUTTON") closeStock(); return; }
   if (act === "stock") { openStock(key); return; }
+  if (act === "report") { ui.report = true; ui.stock = null; render(); return; }
+  if (act === "close-report") { if (e.target === t || t.tagName === "BUTTON") { ui.report = false; render(); } return; }
+  if (act === "print") { window.print(); return; }
   if (act === "decide") {
     const action = t.dataset.action;
     if (action === "ask-reject") { ui.confirm = key; render(); }
@@ -1423,7 +1570,8 @@ document.addEventListener("submit", (e) => {
   if (e.target.id === "setup-form") { e.preventDefault(); connect(e.target); }
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && ui.stock) closeStock();
+  if (e.key === "Escape" && ui.report) { ui.report = false; render(); }
+  else if (e.key === "Escape" && ui.stock) closeStock();
   else if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".hold[data-act=stock]")) { e.preventDefault(); openStock(e.target.dataset.key); }
 });
 $("refresh").addEventListener("click", refresh);

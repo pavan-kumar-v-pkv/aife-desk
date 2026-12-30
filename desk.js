@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v22";   // v22: a sector over its cap says what happens (no new buys, no forced sale); v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v23";   // v23: the main account is the baseline (its 12-1 momentum failed in research); your FYERS account says which paper account it follows and why; the small-cap momentum account (H66); v22: a sector over its cap says what happens (no new buys, no forced sale); v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -607,7 +607,7 @@ function roadToLive(snap) {
 }
 
 /* H53: the same money split equally between the six paper strategies, or tilted monthly toward the ones beating the index. */
-const ALLOC_LABEL = { main: "Main account", h17: "H20", h29a: "H30", h31a: "H32", h34a: "H35", h36d: "H37" };
+const ALLOC_LABEL = { main: "Baseline (main)", h17: "H20", h29a: "H30", h31a: "H32", h34a: "H35", h36d: "H37" };
 function allocatorRows(a) {
   if (!a) return "";
   const w = Object.entries(a.weights || {}).sort((x, y) => y[1] - x[1])
@@ -774,7 +774,7 @@ function divergencePanel(snap) {
   const body = rows.map((r) => {
     const a = r.attribution || {};
     const gap = r.quote_gap_fills ? `${pct(N(r.quote_gap_mean), 2)} over ${r.quote_gap_fills} fills with a quote` : "no recorded quote beside a fill yet";
-    return `<div class="row wrap"><div class="grow"><div class="title">${esc(r.name === "main" ? "Main account" : labels[r.name] || r.name)}</div>
+    return `<div class="row wrap"><div class="grow"><div class="title">${esc(r.name === "main" ? "Baseline (main account)" : labels[r.name] || r.name)}</div>
       <div class="detail">${r.fills} fills · signal close to open ${pct(N(r.signal_decay_mean), 2)} on average · open to real quote ${esc(gap)}</div>
       <div class="detail">${a.trades} closed trades: signal ${money(a.signal)}, overnight moves ${money(a.overnight)}, costs ${money(a.costs)}, booked ${money(a.gain)}</div>
       <div class="detail">turnover ${N(r.turnover) === null ? "n/a" : N(r.turnover).toFixed(1) + "x a year"} · cash ${pctPlain(N(r.cash_share))} of the account</div></div></div>`;
@@ -1134,7 +1134,7 @@ function accounts(snap) {
       sectors: s.sector_exposure || {}, limits: s.risk_limits || null, signal_day: s.signal_day };
   };
   const card = st.scorecard;
-  const main = one("main", "Main: momentum 12-1", snap.summary, card ? { worst_fall: -N(card.strategy_max_drawdown),
+  const main = one("main", "Baseline: momentum 12-1", snap.summary, card ? { worst_fall: -N(card.strategy_max_drawdown),
     after_tax: card.after_tax && card.after_tax.index_return !== "None" ? card.after_tax : null,
     versus: { "NIFTY 500": { excess_return: card.excess_return, index_return: card.index_return, sessions: card.sessions } } } : null);
   const others = Object.entries(snap.forward || {}).map(([k, s]) => one(k, tests[k]?.label || k.toUpperCase(), s, tests[k]));
@@ -1384,6 +1384,16 @@ function realStrip(snap) {
     <button type="button" class="btn small" data-act="tab" data-key="orders">Details</button></div>`;
 }
 
+const REAL_SOURCE = { main: "the main paper account (the baseline)", h29a: "Swing pullback (H30)", h31a: "Confluence (H32)",
+  h50: "Machine-learning ranking (H55)", h57: "Small-cap momentum (H66)" };
+
+function realSource(plan) {
+  if (!plan) return "";
+  const src = plan.source || "main", notes = plan.notes || [];
+  return `<div class="big-note">Follows <b>${esc(REAL_SOURCE[src] || src)}</b>. Reviewed at each month's last session: after 60 sessions, the supported account furthest ahead of both the NIFTY 500 and its equal-weight version is followed; a change needs a 2-point lead over the current one. Until one qualifies, it follows the main account.</div>
+    ${notes.length ? `<div class="alert info">${notes.map(esc).join("<br>")}</div>` : ""}`;
+}
+
 function realPanel(snap) {
   const r = realOf(snap);
   if (!r) return "";
@@ -1405,7 +1415,7 @@ function realPanel(snap) {
       <div><div class="label">Realised</div><div class="num big ${tone(N(book.realised))}">${N(book.realised) ? rsSigned(N(book.realised)) : "–"}</div></div></div>
     ${holdings.length ? `<div class="tablewrap" style="margin-top:8px"><table><thead><tr><th class="text">Stock</th><th>Qty</th><th>Cost</th><th class="text">Since</th></tr></thead><tbody>
       ${holdings.map((h) => `<tr><td class="text">${symBtn(h.symbol)}</td><td class="num">${esc(h.quantity)}</td><td class="num">${rs2(N(h.cost))}</td><td class="text">${esc(dayShort(h.since))}</td></tr>`).join("")}</tbody></table></div>` : ""}` : "";
-  return panel("Your FYERS account", `${toPlace}${books}
+  return panel("Your FYERS account", `${realSource(plan)}${toPlace}${books}
     <div class="big-note" style="margin-top:10px">Execution test with ${rs(N(plan?.capital ?? book?.capital))}: it checks placing orders, real fills, charges and the books. It holds 1 to 4 stocks, not the strategy's 20, so its returns say nothing about the strategy. The engine never sends an order; you place them in the FYERS app. Charges are by rule until contract notes are read.</div>`, "execution test");
 }
 
@@ -1421,7 +1431,7 @@ function reportSheet(snap) {
       <div class="detail muted">AIFE paper accounts · paper money, no real orders · generated ${esc(new Date().toLocaleString("en-IN"))}</div></div>
       <div class="inline no-print"><button type="button" class="btn small primary" data-act="print">Print or save as PDF</button>
       <button type="button" class="btn small" data-act="close-report" aria-label="Close">✕</button></div></div>
-    <h3>Main account</h3>
+    <h3>Main account (the baseline)</h3>
     <div class="tax-sum">
       <div><div class="label">Value</div><div class="num big">${rs(N(s.equity))}</div></div>
       <div><div class="label">Since start, before tax</div><div class="num big ${tone(N(s.return_since_start))}">${pct(N(s.return_since_start))}</div></div>

@@ -11,7 +11,7 @@
  * (data/fyers/auth.json), which exchanges it with the app secret that stays there.
  */
 
-const APP_VERSION = "desk-app-v23";   // v23: the main account is the baseline (its 12-1 momentum failed in research); your FYERS account says which paper account it follows and why; the small-cap momentum account (H66); v22: a sector over its cap says what happens (no new buys, no forced sale); v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
+const APP_VERSION = "desk-app-v24";   // v24: the real account names the fund bar and the stop (follow-best-v2) and the core mix; v23: the main account is the baseline (its 12-1 momentum failed in research); your FYERS account says which paper account it follows and why; the small-cap momentum account (H66); v22: a sector over its cap says what happens (no new buys, no forced sale); v21: your FYERS account (orders to place by hand, books matched to FYERS trades) on Orders and Overview; v20: tax panel on Book, coming up and this week on Overview with a printable weekly report, all accounts together on Risk; v19: after tax, if sold today, as a headline and on every strategy; no "missing run" alert on a holiday a machine already checked; v18: recorder silence judged as of the data's download, and data refreshed every 5 minutes while open; v17: System matches who does what now (no GitHub run button), Orders opens on fills when nothing is planned, Research filters by verdict, Book without duplicate panels; v16: Overview with daily P&L and allocation, Strategies cards, Risk screen
 const DECISIONS_VERSION = "desk-decisions-v1";
 const FYERS_HANDOFF = { path: "data/fyers/auth.json", version: "fyers-auth-v1" };
 const IST_OFFSET_MIN = 330;
@@ -1384,13 +1384,13 @@ function realStrip(snap) {
     <button type="button" class="btn small" data-act="tab" data-key="orders">Details</button></div>`;
 }
 
-const REAL_SOURCE = { main: "the main paper account (the baseline)", h29a: "Swing pullback (H30)", h31a: "Confluence (H32)",
+const REAL_SOURCE = { core: "no strategy: the core mix (60% NIFTY 500 index fund, 20% gold, 20% government bonds)", main: "the main paper account (the baseline)", h29a: "Swing pullback (H30)", h31a: "Confluence (H32)",
   h50: "Machine-learning ranking (H55)", h57: "Small-cap momentum (H66)" };
 
 function realSource(plan) {
   if (!plan) return "";
   const src = plan.source || "main", notes = plan.notes || [];
-  return `<div class="big-note">Follows <b>${esc(REAL_SOURCE[src] || src)}</b>. Reviewed at each month's last session: after 60 sessions, the supported account furthest ahead of both the NIFTY 500 and its equal-weight version is followed; a change needs a 2-point lead over the current one. Until one qualifies, it follows the main account.</div>
+  return `<div class="big-note">Follows <b>${esc(REAL_SOURCE[src] || src)}</b>. Reviewed at each month's last session: after 60 sessions, the supported account furthest ahead of the NIFTY 500, its equal-weight version and a momentum index fund you could buy instead is followed; a change needs a 2-point lead over the current one. Until one qualifies, it follows the main account. Your stop: a followed strategy that trails the NIFTY 500 by 10 points over its last 250 sessions is dropped for good, and the money goes to the core mix (60% NIFTY 500 index fund, 20% gold, 20% government bonds).</div>
     ${notes.length ? `<div class="alert info">${notes.map(esc).join("<br>")}</div>` : ""}`;
 }
 
